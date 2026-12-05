@@ -1,8 +1,8 @@
 //! The [`Kernel`] value: tolerances, deterministic RNG and caches, passed explicitly to
 //! operations in place of upstream's process-global context.
 //!
-//! Modified by Alp Lab AB, 2026-12-05: the switches and counters of the verified fast paths
-//! (`Kernel::fast_paths`).
+//! Modified by Alp Lab AB, 2026-12-05: the switches of the verified fast paths
+//! (`Kernel::fixes`) and their test-only counters (`fast_path_stats`).
 //!
 //! Upstream: `source/SMLib/inc/SmContext.h` (`SmContext`), `SmTol.h` (`SmTol`,
 //! `SmTol3d`), the tolerance defaults of `SmMath.h`, the `SmCacheMgr*` classes, and
@@ -423,47 +423,89 @@ pub struct UpstreamFixes {
     pub curve_tight_box_interval_knots: bool,
     /// `SmTopologyIntersector::IntersectTopology` skips a face pair whose face boxes lie farther apart than the intersection tolerance (a box that cannot be computed, or holds nothing, rules nothing out), and `SmBrep::MakeEdgeInFaceWithVU`, on a plane, leaves in place without classifying an inner loop whose test point lies outside the box of the new face's outer loop (grown by the edges' tolerances, at the retry tolerance). Upstream pairs every face of one sheet with every face of the other through whole-surface checks and classifies every inner loop against each imprinted face, so a 2D boolean of a sheet with n holes takes time in n^2 (WR-527, #1526/#1527; the fork's tangency-labs/smlib@60b1c6a).
     pub boolean_skips_faces_apart: bool,
+    /// Not upstream: turns off the verified fast path that decides an inner loop's nesting in `MakeEdgeInFaceWithVU` from the geometry where it is proven (`topology::brep::p9`), so upstream's own classification runs for every loop. The result is the same either way; only the time differs. Off (the fast path runs) by default.
+    pub disable_nesting_fast_path: bool,
+    /// Not upstream: turns off the verified fast path that skips a loop in `PointClassify`'s containment walk whose box excludes the point (`query::face::p2`). The result is the same either way. Off (the fast path runs) by default.
+    pub disable_containment_fast_path: bool,
+    /// Not upstream: turns off the scoped bookkeeping of the glue edits' notify records (`topology::brep::p3`, `topology::brep::p2`), which seeds and drops only the records an edit touches instead of every record of the B-rep. The records, attributes, callbacks and ids are the same either way. Off (the scoped path runs) by default.
+    pub disable_scoped_records: bool,
 }
 
-/// Not upstream: the switches and counters of the verified fast paths, which decide a
-/// classification from the geometry where it proves the answer and leave every other
-/// case to upstream's own code: the nesting test of an inner loop in `MakeEdgeInFaceWithVU`
-/// (`topology::brep::p9`) and the loop containment walk of `PointClassify`
-/// (`query::face::p2`). Both are on by default; the tests turn them off to compare, and
-/// read the counters to see what the paths save.
-#[derive(Debug, Clone)]
-pub(crate) struct FastPaths {
-    /// Decide an inner loop's nesting from the geometry where it is proven.
-    pub(crate) nesting: bool,
-    /// Skip a loop in the containment walk whose box excludes the point.
-    pub(crate) containment: bool,
-    /// The inner loops whose nesting was classified (the original code ran).
-    pub(crate) nesting_classified: Cell<usize>,
-    /// The inner loops whose nesting the geometry decided.
-    pub(crate) nesting_decided: Cell<usize>,
-    /// The loops the containment walk ran on.
-    pub(crate) containment_walked: Cell<usize>,
-    /// The loops the containment walk skipped.
-    pub(crate) containment_skipped: Cell<usize>,
-}
-
-impl Default for FastPaths {
-    fn default() -> Self {
-        Self {
-            nesting: true,
-            containment: true,
-            nesting_classified: Cell::new(0),
-            nesting_decided: Cell::new(0),
-            containment_walked: Cell::new(0),
-            containment_skipped: Cell::new(0),
-        }
+/// Not upstream: the counters of the verified fast paths (the switches are
+/// [`UpstreamFixes::disable_nesting_fast_path`] and its siblings). They exist in test
+/// builds only, per thread, so no public type carries them; the tests reset them before
+/// a run and read them after, to see what the paths save.
+pub(crate) mod fast_path_stats {
+    /// What a fast path counts.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Counter {
+        /// An inner loop whose nesting was classified (the original code ran).
+        NestingClassified,
+        /// An inner loop whose nesting the geometry decided.
+        NestingDecided,
+        /// A loop the containment walk ran on.
+        ContainmentWalked,
+        /// A loop the containment walk skipped.
+        ContainmentSkipped,
     }
-}
 
-impl FastPaths {
+    /// The counts of one thread since [`reset`].
+    #[cfg(test)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub(crate) nesting_classified: usize,
+        pub(crate) nesting_decided: usize,
+        pub(crate) containment_walked: usize,
+        pub(crate) containment_skipped: usize,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts {
+            nesting_classified: 0,
+            nesting_decided: 0,
+            containment_walked: 0,
+            containment_skipped: 0,
+        }) };
+    }
+
+    /// Counts `n` more of `counter` (a no-op outside test builds).
+    #[cfg(test)]
+    pub(crate) fn add(counter: Counter, n: usize) {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            let slot = match counter {
+                Counter::NestingClassified => &mut v.nesting_classified,
+                Counter::NestingDecided => &mut v.nesting_decided,
+                Counter::ContainmentWalked => &mut v.containment_walked,
+                Counter::ContainmentSkipped => &mut v.containment_skipped,
+            };
+            *slot = slot.saturating_add(n);
+            c.set(v);
+        });
+    }
+
+    /// Counts `n` more of `counter` (a no-op outside test builds).
+    #[cfg(not(test))]
+    #[inline]
+    pub(crate) fn add(_counter: Counter, _n: usize) {}
+
     /// Counts one more of `counter`.
-    pub(crate) fn tick(counter: &Cell<usize>) {
-        counter.set(counter.get().saturating_add(1));
+    #[inline]
+    pub(crate) fn tick(counter: Counter) {
+        add(counter, 1);
+    }
+
+    /// Zeroes this thread's counts.
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        COUNTS.with(|c| c.set(Counts::default()));
+    }
+
+    /// This thread's counts since [`reset`].
+    #[cfg(test)]
+    pub(crate) fn read() -> Counts {
+        COUNTS.with(std::cell::Cell::get)
     }
 }
 
@@ -523,9 +565,6 @@ pub struct Kernel {
     pub memoize_curve_caches: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
-    /// Not upstream: the verified fast paths' switches and counters.
-    #[doc(hidden)]
-    pub(crate) fast_paths: FastPaths,
     /// Not upstream: the default-record map of the last `kernel_named_edit`
     /// (`topology::brep::p3`), kept only to reuse its allocation; every edit resets it
     /// to the records of a fresh seeding, so it never carries state between edits.
@@ -552,7 +591,6 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: !cfg!(feature = "curve-memo-off"),
             fixes: UpstreamFixes::default(),
-            fast_paths: FastPaths::default(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
         }
     }

@@ -163,7 +163,8 @@ use crate::intersect::curve_class::p9::{
 use crate::intersect::point_class::{
     ClassGeometry, ClassObject, ClassObjectKind, PointClassType, PointClassification,
 };
-use crate::kernel::{FastPaths, Kernel};
+use crate::kernel::fast_path_stats::{self, Counter};
+use crate::kernel::Kernel;
 use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::r#loop::{contains_uv_point_with_topology, UvContainment};
@@ -1197,7 +1198,7 @@ fn point_classify_with_topology(
 
     // The loops the walk may pass over by their boxes (see `LoopSkip`): only on a plane,
     // and not for a caller's own loop list, whose outer loop may be missing
-    let skip = if k.fast_paths.containment && !tgt_loops_only {
+    let skip = if !k.fixes.disable_containment_fast_path && !tgt_loops_only {
         LoopSkip::new(k, surface, uv)
     } else {
         None
@@ -1210,7 +1211,7 @@ fn point_classify_with_topology(
         // An inner loop the point is far from is outside it
         if let (false, Some(skip)) = (is_outer, skip.as_ref()) {
             if skip.excludes(k, b, l) {
-                FastPaths::tick(&k.fast_paths.containment_skipped);
+                fast_path_stats::tick(Counter::ContainmentSkipped);
                 // what the walk of that loop would leave (`type_inner` is read after the
                 // loops for a caller's own loop list only, which is never skipped)
                 type_inner = PointContainment::Outside;
@@ -1219,7 +1220,7 @@ fn point_classify_with_topology(
                 continue;
             }
         }
-        FastPaths::tick(&k.fast_paths.containment_walked);
+        fast_path_stats::tick(Counter::ContainmentWalked);
 
         // check TargetPoint containment
         let UvContainment {
@@ -1283,7 +1284,7 @@ fn point_classify_with_topology(
 }
 
 /// The inner loops the containment walk of [`point_classify_with_topology`] may pass over
-/// for a point of a planar face (the fast path of `Kernel::fast_paths`).
+/// for a point of a planar face (the fast path `Kernel::fixes.disable_containment_fast_path` turns off).
 ///
 /// [`contains_uv_point_with_topology`] of a loop answers `Inside` or `OnBoundary` only
 /// when (a) the point's surface point lies within an edge's tolerance of the edge

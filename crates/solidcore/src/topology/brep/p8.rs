@@ -1676,10 +1676,17 @@ mod tests {
         curves: &[Curve],
         use_boxes: bool,
         fast_paths: bool,
-    ) -> (Brep, NewFaces, String, FaceSearch, crate::kernel::FastPaths) {
+    ) -> (
+        Brep,
+        NewFaces,
+        String,
+        FaceSearch,
+        crate::kernel::fast_path_stats::Counts,
+    ) {
         let mut k = Kernel::default();
-        k.fast_paths.nesting = fast_paths;
-        k.fast_paths.containment = fast_paths;
+        k.fixes.disable_nesting_fast_path = !fast_paths;
+        k.fixes.disable_containment_fast_path = !fast_paths;
+        crate::kernel::fast_path_stats::reset();
         let mut b = p3::new_brep(&mut k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
         let region = b.infinite_region();
         let mut state = crate::topology::brep::p2::ArenaNotifyState::new(&b);
@@ -1715,7 +1722,7 @@ mod tests {
         )
         .unwrap();
         let print = fingerprint(&k, &b, &made);
-        (b, made, print, search, k.fast_paths.clone())
+        (b, made, print, search, crate::kernel::fast_path_stats::read())
     }
 
     /// The faces and edges are the same with and without the boxes, and the boxes only
@@ -1809,13 +1816,16 @@ mod tests {
     /// on). A switch that is off decides and skips nothing.
     fn assert_same_with_and_without_fast_paths(
         curves: &[Curve],
-    ) -> (crate::kernel::FastPaths, crate::kernel::FastPaths) {
+    ) -> (
+        crate::kernel::fast_path_stats::Counts,
+        crate::kernel::fast_path_stats::Counts,
+    ) {
         let (_, off_faces, off_print, _, off) = make_planar_with_fast_paths(curves, true, false);
         let (_, on_faces, on_print, _, on) = make_planar_with_fast_paths(curves, true, true);
         assert_eq!(off_faces, on_faces);
         assert_eq!(off_print, on_print);
-        assert_eq!(off.nesting_decided.get(), 0);
-        assert_eq!(off.containment_skipped.get(), 0);
+        assert_eq!(off.nesting_decided, 0);
+        assert_eq!(off.containment_skipped, 0);
         (off, on)
     }
 
@@ -1848,16 +1858,16 @@ mod tests {
     fn the_work_of_a_plate_with_holes_grows_with_the_holes_not_their_square() {
         // the loops the split's nesting test classified plus the loops the containment
         // walks ran on: what the fast paths leave to the original code
-        let work = |c: &crate::kernel::FastPaths| {
-            c.nesting_classified.get() + c.containment_walked.get()
+        let work = |c: &crate::kernel::fast_path_stats::Counts| {
+            c.nesting_classified + c.containment_walked
         };
         let (_, small) = assert_same_with_and_without_fast_paths(&holed_plate(16));
         let (full, large) = assert_same_with_and_without_fast_paths(&holed_plate(64));
         assert!(
-            large.nesting_decided.get() > 0 && large.containment_skipped.get() > 0,
+            large.nesting_decided > 0 && large.containment_skipped > 0,
             "the fast paths decided {} nestings and skipped {} loops of 64 holes",
-            large.nesting_decided.get(),
-            large.containment_skipped.get()
+            large.nesting_decided,
+            large.containment_skipped
         );
         // four times the holes: about four times the work, not sixteen
         assert!(

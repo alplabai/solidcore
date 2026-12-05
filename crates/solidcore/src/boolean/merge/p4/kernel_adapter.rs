@@ -3,7 +3,7 @@
 //! Upstream: `source/SMLib/src/SmMerge.cpp`, `source/SMLib/src/SmTopologyIntersector.cpp`.
 //!
 //! Modified by Alp Lab AB, 2026-12-05: the cache kernels carry the verified fast-path
-//! switches of the kernel they copy.
+//! switches (`Kernel::fixes`) of the kernel they copy.
 //!
 //! | Rust | Upstream |
 //! |------|----------|
@@ -69,7 +69,6 @@ fn cache_kernel(k: &Kernel, context: &Context) -> Kernel {
         upstream_ub_passed: Vec::new(),
         memoize_curve_caches: k.memoize_curve_caches,
         fixes: k.fixes,
-        fast_paths: k.fast_paths.clone(),
         notify_records: crate::topology::topology::NotifyRecords::new(),
     }
 }

@@ -48,7 +48,7 @@
 //! in place without classifying it, as the fork's tangency-labs/smlib@60b1c6a.
 //!
 //! Modified by Alp Lab AB, 2026-12-05: `MakeEdgeInFaceWithVU`'s nesting test of the inner
-//! loops of the split face (`NestingProof`, the fast path of `Kernel::fast_paths`)
+//! loops of the split face (`NestingProof`, the fast path `Kernel::fixes.disable_nesting_fast_path` turns off)
 //! leaves a loop in place without classifying it where the geometry proves that both
 //! classifications would; every other loop is classified as upstream.
 
@@ -57,7 +57,8 @@ use crate::error::{ignore_status, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object::NotifyOperation;
-use crate::kernel::{FastPaths, Kernel};
+use crate::kernel::fast_path_stats::{self, Counter};
+use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2247,7 +2248,7 @@ fn redistribute_inner_loops(
 
     // Verified fast path (`NestingProof`): the loops the geometry proves stay in the
     // original face, without classifying them; every other loop runs the code below.
-    let proof = if classify_to_original && k.fast_paths.nesting && loops.len() > 1 {
+    let proof = if classify_to_original && !k.fixes.disable_nesting_fast_path && loops.len() > 1 {
         NestingProof::new(k, b, face, new_face)
     } else {
         None
@@ -2289,9 +2290,9 @@ fn redistribute_inner_loops(
             && outer_trims_present(b, face)?
             && outer_trims_present(b, new_face)?;
         if keeps {
-            FastPaths::tick(&k.fast_paths.nesting_decided);
+            fast_path_stats::tick(Counter::NestingDecided);
         } else {
-            FastPaths::tick(&k.fast_paths.nesting_classified);
+            fast_path_stats::tick(Counter::NestingClassified);
         }
         let target = if classify_to_original { face } else { new_face };
         let other = if classify_to_original { new_face } else { face };
@@ -2470,7 +2471,7 @@ fn outer_trims_present(b: &Brep, face: FaceId) -> Result<bool> {
 }
 
 /// What [`redistribute_inner_loops`] can decide without classifying (the fast path of
-/// `Kernel::fast_paths`, `nesting`): that an inner loop stays in the original face.
+/// `Kernel::fixes.disable_nesting_fast_path`): that an inner loop stays in the original face.
 ///
 /// The original code classifies the loop's sample point against the original face's
 /// outer loop (`point_3d_classify`, outer loop only, retried at 100 times the tolerance
