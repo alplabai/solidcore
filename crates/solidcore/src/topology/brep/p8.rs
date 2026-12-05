@@ -4,7 +4,8 @@
 //!
 //! Modified by Alp Lab AB, 2026-12-05: candidate boxes in [`create_faces_with_curves`]
 //! (the face a loop starts in is found among the faces whose box holds the start point,
-//! in the same order, instead of by classifying against every face).
+//! in the same order, instead of by classifying against every face), and a face-to-slot
+//! index for the deleting pass (instead of a search of `faces` per deleted loop).
 //!
 //! | Rust                                   | Upstream                                  |
 //! |----------------------------------------|-------------------------------------------|
@@ -72,6 +73,8 @@
 //! - **Bounds.** No recursion here (`sm_MarkLoopsToDelete` bounds its own); every loop
 //!   runs over input arrays, B-rep lists or the solutions of a finite intersection, whose
 //!   splits are bounded by the solutions found.
+
+use std::collections::BTreeMap;
 
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
@@ -643,6 +646,8 @@ pub(crate) fn create_faces_with_curves_searched(
         // move to the new face), so its box keeps holding it and needs no update; the
         // big face covers the whole surface and has none.
         let mut face_boxes: Vec<Option<Extent3d>> = vec![None];
+        // The slot of each live face in `faces` (a face is in one slot at most).
+        let mut slot_of: BTreeMap<FaceId, usize> = BTreeMap::from([(new_face, 0)]);
 
         let face_loops = face2::loops(b, new_face, false, None)?;
         if face_loops.len() != 1 {
@@ -787,6 +792,7 @@ pub(crate) fn create_faces_with_curves_searched(
                     if !last_edge {
                         return Err(SolidError::sm_err(OP));
                     }
+                    slot_of.insert(nf, faces.len());
                     faces.push(Some(nf));
                     face_boxes.push(planar_face_box(k, b, nf, tol));
                 }
@@ -819,7 +825,8 @@ pub(crate) fn create_faces_with_curves_searched(
                 },
             )?;
 
-            let Some(slot) = faces.iter_mut().find(|x| **x == Some(face)) else {
+            // (removed as it is cleared: a face deleted twice is not found the second time)
+            let Some(slot) = slot_of.remove(&face).and_then(|i| faces.get_mut(i)) else {
                 return Err(SolidError::sm_err(OP));
             };
             *slot = None;
