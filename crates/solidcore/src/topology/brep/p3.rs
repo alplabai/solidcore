@@ -103,6 +103,12 @@
 //!   the source is copied, so both agree on every reachable path.
 //! - **No recursion.** Every loop is bounded by its input lists; `DeleteFace`'s shell
 //!   split loop removes at least one vertex per pass.
+//!
+//! Modified by Alp Lab AB, 2026-12-05: the reseed of the kernel's notify records before
+//! an edit visits only what changed since the last one (`reseed`), and seeding new
+//! objects tells the store which keys it added.
+
+mod reseed;
 
 use std::borrow::Cow;
 
@@ -753,36 +759,42 @@ pub(crate) fn seed_records(
 /// Leaves `records` exactly as [`seed_records`] does on an empty map (a default record
 /// for every object of `b`, and for the B-rep), whatever it held before: records of
 /// objects that are still there are reset in place and the rest is added or dropped, so
-/// an edit that notifies through the same B-rep again reuses most of the map.
+/// an edit that notifies through the same B-rep again reuses most of the map. With
+/// `scoped`, only what changed since the store's last reseed of `b` is visited
+/// ([`reseed`]); the map is the same.
 fn reseed_records(
     records: &mut crate::topology::topology::NotifyRecords,
-    b: &Brep,
-    key_of: &dyn Fn(EntityRef) -> ObjectRef,
+    b: &mut Brep,
+    serial: u64,
+    scoped: bool,
 ) {
-    // The B-rep first: kernel keys (kind 0) and `entities` (by kind, then slot) come
-    // out ascending, so the sort is skipped, as it gives the same vector either way.
-    let mut keys: Vec<ObjectKey> = std::iter::once(p2::brep_ref(b).key)
-        .chain(entities(b).map(|e| key_of(e).key))
-        .collect();
-    if !keys.is_sorted() {
-        keys.sort_unstable();
-    }
-    keys.dedup();
-    // (both ascending: `retain` visits the records in key order)
-    let mut next = 0;
-    records.retain(|key, record| {
-        while keys.get(next).is_some_and(|k| k < key) {
-            next += 1;
-        }
-        let keep = keys.get(next) == Some(key);
-        *record = topo::Topology::default();
-        keep
-    });
-    if records.len() != keys.len() {
-        for key in keys {
-            records.or_default(key);
-        }
-    }
+    let key_of = move |e: EntityRef| topology_ref(serial, e);
+    let decode = move |key: ObjectKey| topology_entity(serial, key);
+    let scheme = reseed::Scheme {
+        domain: serial,
+        brep_key: p2::brep_ref(b).key,
+        key_of: &key_of,
+        decode: &decode,
+    };
+    reseed::reseed(records, b, &scheme, scoped);
+}
+
+/// [`reseed_records`] for a store named by the arena identities
+/// ([`crate::topology::loopuse::notify_ref`], what [`p2::ArenaNotifyState`] seeds):
+/// leaves exactly the records of [`p2::ArenaNotifyState::new`] of `b`.
+pub(crate) fn reseed_arena_records(
+    records: &mut crate::topology::topology::NotifyRecords,
+    b: &mut Brep,
+    scoped: bool,
+) {
+    let scheme = reseed::Scheme {
+        // (a B-rep serial is below `MAX_BREP_SERIAL`, so no kernel domain is this one)
+        domain: u64::MAX,
+        brep_key: lu1::notify_ref(brep_entity()).key,
+        key_of: &lu1::notify_ref,
+        decode: &lu1::entity_of_notify_key,
+    };
+    reseed::reseed(records, b, &scheme, scoped);
 }
 
 /// The kinds of topology keys with their class type codes (`GetType`), by kind number:
@@ -1219,6 +1231,8 @@ fn seed_records_once(
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<()> {
     let brep_key = p2::brep_ref(b).key;
+    // (the keys this adds, which the store notes for its next scoped reseed)
+    let mut added: Vec<ObjectKey> = Vec::new();
     let (map, progress) = records
         .progress_for(progress.0, progress.1)
         .ok_or(RESERVED_KEY)?;
@@ -1229,12 +1243,20 @@ fn seed_records_once(
     for (kind, (slots, seeded_to)) in kinds {
         for index in (*seeded_to..slots).map_while(|i| u32::try_from(i).ok()) {
             if is_live(b, kind, index) {
-                map.entry(key_of(kind_entity(kind, index)).key).or_default();
+                let key = key_of(kind_entity(kind, index)).key;
+                if let std::collections::btree_map::Entry::Vacant(v) = map.entry(key) {
+                    v.insert(topo::Topology::default());
+                    added.push(key);
+                }
             }
         }
         *seeded_to = slots.max(*seeded_to);
     }
-    map.entry(brep_key).or_default();
+    if let std::collections::btree_map::Entry::Vacant(v) = map.entry(brep_key) {
+        v.insert(topo::Topology::default());
+        added.push(brep_key);
+    }
+    records.note_added(added);
     Ok(())
 }
 
@@ -1284,7 +1306,7 @@ pub(crate) fn kernel_named_edit<R>(
     let label = b.key();
     b.set_key(topology_ref(serial, brep_entity()).key);
     let mut records = std::mem::take(&mut k.notify_records);
-    reseed_records(&mut records, b, &key_of);
+    reseed_records(&mut records, b, serial, !k.fixes.disable_scoped_records);
     let mut attributes = crate::geom::attribute::AttributeStore::default();
     // (not upstream) the B-rep's own attributes, under the edit's identities
     let seeded = p2::seed_brep_attributes(&mut attributes, b.take_attributes(), &key_of);

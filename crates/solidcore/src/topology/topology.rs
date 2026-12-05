@@ -3,6 +3,10 @@
 //! merged or copied counterparts; plus topology-change tracking through the
 //! context's system notify callback (`SmTrackTopologyChanges`).
 //!
+//! Modified by Alp Lab AB, 2026-12-05: [`NotifyRecords`] also remembers which records
+//! changed since a reseed left it with default records only (`ScopeMark`), so the next
+//! reseed visits those instead of every record.
+//!
 //! Upstream: `source/SMLib/inc/SmTopology.h`, `source/SMLib/src/SmTopology.cpp`,
 //! `source/SMLib/inc/SmTrackTopologyChanges.h`,
 //! `source/SMLib/src/SmTrackTopologyChanges.cpp`.
@@ -317,6 +321,27 @@ pub trait TopologyRecords {
 pub struct NotifyRecords {
     map: BTreeMap<ObjectKey, Topology>,
     progress: Vec<SeedProgress>,
+    /// Set by a reseed (`topology::brep::p3`): the map then held exactly a default
+    /// record for each live object of one B-rep (and the B-rep), and every change made
+    /// since is in `dirty` or in the B-rep's arenas. Dropped by any change this cannot
+    /// follow (a removal, mutable access to every record).
+    scope: Option<ScopeMark>,
+    /// The keys written, added or handed out for writing since `scope` was set.
+    dirty: BTreeSet<ObjectKey>,
+}
+
+/// What a [`NotifyRecords`] held when a reseed left it with exactly the default records of
+/// one B-rep value (`topology::brep::p3`).
+#[derive(Debug, Clone)]
+pub(crate) struct ScopeMark {
+    /// The key scheme the records are under (a B-rep serial, or the arena scheme).
+    pub(crate) domain: u64,
+    /// The B-rep value ([`ProgressTag`]).
+    pub(crate) instance: Arc<()>,
+    /// Per kind: the slot count of the arena then.
+    pub(crate) slots: [usize; 10],
+    /// Per kind: the removals the arena had logged then.
+    pub(crate) removed: [usize; 10],
 }
 
 /// How far a [`NotifyRecords`] has checked and seeded the objects of one B-rep value,
@@ -375,6 +400,8 @@ impl From<BTreeMap<ObjectKey, Topology>> for NotifyRecords {
         Self {
             map,
             progress: Vec::new(),
+            scope: None,
+            dirty: BTreeSet::new(),
         }
     }
 }
@@ -394,16 +421,21 @@ impl NotifyRecords {
 
     /// The record of `key`, made default first if it has none.
     pub fn or_default(&mut self, key: ObjectKey) -> &mut Topology {
+        self.note_dirty(key);
         self.map.entry(key).or_default()
     }
 
     /// Sets the record of `key`, returning the previous one.
     pub fn insert(&mut self, key: ObjectKey, record: Topology) -> Option<Topology> {
+        self.note_dirty(key);
         self.map.insert(key, record)
     }
 
     /// Mutable access to the record of `key`.
     pub fn get_mut(&mut self, key: &ObjectKey) -> Option<&mut Topology> {
+        if self.scope.is_some() && self.map.contains_key(key) {
+            self.dirty.insert(*key);
+        }
         self.map.get_mut(key)
     }
 
@@ -411,25 +443,78 @@ impl NotifyRecords {
     pub fn values_mut(
         &mut self,
     ) -> std::collections::btree_map::ValuesMut<'_, ObjectKey, Topology> {
+        self.forget_scope();
         self.map.values_mut()
     }
 
     /// Removes the record of `key`.
     pub fn remove(&mut self, key: &ObjectKey) -> Option<Topology> {
         self.progress.clear();
+        self.forget_scope();
         self.map.remove(key)
     }
 
     /// Keeps the records `keep` accepts (it may also change them).
     pub fn retain(&mut self, keep: impl FnMut(&ObjectKey, &mut Topology) -> bool) {
         self.progress.clear();
+        self.forget_scope();
         self.map.retain(keep);
     }
 
     /// Removes every record.
     pub fn clear(&mut self) {
         self.progress.clear();
+        self.forget_scope();
         self.map.clear();
+    }
+
+    /// Notes that `key` may now differ from a default record (or be new).
+    fn note_dirty(&mut self, key: ObjectKey) {
+        if self.scope.is_some() {
+            self.dirty.insert(key);
+        }
+    }
+
+    /// Drops what [`Self::scope_mark`] knows: the records changed in a way not tracked.
+    fn forget_scope(&mut self) {
+        self.scope = None;
+        self.dirty.clear();
+    }
+
+    /// Notes that the records of `keys` were added (`topology::brep::p3`'s seeding of
+    /// new objects, through [`Self::progress_for`]).
+    pub(crate) fn note_added(&mut self, keys: impl IntoIterator<Item = ObjectKey>) {
+        if self.scope.is_some() {
+            self.dirty.extend(keys);
+        }
+    }
+
+    /// What the last reseed left, if nothing since has made it unknown.
+    pub(crate) fn scope_mark(&self) -> Option<&ScopeMark> {
+        self.scope.as_ref()
+    }
+
+    /// For a reseed: the records, the mark and the keys touched since it (both taken:
+    /// the caller sets a new mark). The seeding progress is forgotten, as a `retain`
+    /// does.
+    pub(crate) fn reseed_access(
+        &mut self,
+    ) -> (
+        &mut BTreeMap<ObjectKey, Topology>,
+        Option<ScopeMark>,
+        BTreeSet<ObjectKey>,
+    ) {
+        self.progress.clear();
+        let mark = self.scope.take();
+        let dirty = std::mem::take(&mut self.dirty);
+        (&mut self.map, mark, dirty)
+    }
+
+    /// Records that the map now holds exactly a default record for each live object of
+    /// the B-rep `mark` describes (and the B-rep).
+    pub(crate) fn set_scope(&mut self, mark: ScopeMark) {
+        self.scope = Some(mark);
+        self.dirty.clear();
     }
 
     /// The records and the progress kept for `id` on the B-rep value `instance` (made
@@ -467,7 +552,7 @@ impl TopologyRecords for NotifyRecords {
     }
 
     fn topology_mut(&mut self, key: ObjectKey) -> Option<&mut Topology> {
-        self.map.get_mut(&key)
+        self.get_mut(&key)
     }
 }
 

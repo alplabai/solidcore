@@ -2,7 +2,8 @@
 //!
 //! Modified by Alp Lab AB, 2026-12-05: a per-B-rep memo of the boxes of the loops' UV trim
 //! curves (`LoopUvBoxes`), stamped by the write accessors of loops, loop uses, edge
-//! uses and edges, for the loop containment walk of `PointClassify`.
+//! uses and edges, for the loop containment walk of `PointClassify`; and a log of the
+//! slots each arena emptied and a scope tag, for the notify records' scoped reseeding.
 //!
 //! Upstream: `source/SMLib/inc/SmBrep.h`, `SmRegion.h`, `SmShell.h`, `SmFace.h`,
 //! `SmLoop.h`, `SmEdge.h`, `SmVertex.h`, the use records `SmFaceuse.h`, `SmLoopuse.h`,
@@ -230,11 +231,21 @@ impl<T: Clone> core::ops::DerefMut for Shared<T> {
 /// be removed (upstream's `delete` of a topology object, unit `topology.brep_p4`),
 /// which empties its slot for good: ids are never reused, so the ids of the other
 /// items do not change, and iteration skips the empty slots.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Arena<I, T> {
     items: Vec<Option<T>>,
     live: usize,
+    /// The indices of the removed items, in the order they were removed (a slot is
+    /// emptied once), so a caller that noted its length can ask which slots emptied
+    /// since. Not part of the arena's value: equality ignores it.
+    removed: Vec<u32>,
     _id: PhantomData<fn() -> I>,
+}
+
+impl<I, T: PartialEq> PartialEq for Arena<I, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items && self.live == other.live
+    }
 }
 
 impl<I, T> Default for Arena<I, T> {
@@ -242,6 +253,7 @@ impl<I, T> Default for Arena<I, T> {
         Self {
             items: Vec::new(),
             live: 0,
+            removed: Vec::new(),
             _id: PhantomData,
         }
     }
@@ -273,7 +285,22 @@ impl<I: ArenaId, T> Arena<I, T> {
     pub fn remove(&mut self, id: I) -> Option<T> {
         let item = self.items.get_mut(id.index() as usize)?.take()?;
         self.live = self.live.saturating_sub(1);
+        self.removed.push(id.index());
         Some(item)
+    }
+
+    /// How many items have been removed from this arena so far (the mark of
+    /// [`Self::removed_since`]).
+    #[must_use]
+    pub(crate) fn removed_count(&self) -> usize {
+        self.removed.len()
+    }
+
+    /// The indices of the items removed after the first `mark` removals, in removal
+    /// order (`mark` is an earlier [`Self::removed_count`]).
+    #[must_use]
+    pub(crate) fn removed_since(&self, mark: usize) -> &[u32] {
+        self.removed.get(mark..).unwrap_or(&[])
     }
 
     /// The item with id `id`, or `None` if the id is out of range or removed.
@@ -889,6 +916,10 @@ pub struct Brep {
     /// (not upstream) Names this B-rep value for the notify records' seeding progress
     /// (`topology::brep::p3`); a clone is another value without one.
     progress_tag: topology::ProgressTag,
+    /// (not upstream) Names this B-rep's arenas for the notify records' scoped reseeding
+    /// (`topology::brep::p3`): a clone is another value without one, and a rollback
+    /// ([`Brep::restore_from`]) does not keep it, since it puts back older arenas.
+    scope_tag: topology::ProgressTag,
     /// Edge/face/edge-use identities supplied when their geometry was bound. These
     /// record producer provenance; they are never inferred from an opaque geometry
     /// owner.
@@ -950,6 +981,7 @@ impl Brep {
             locked_bounding_box: self.locked_bounding_box,
             notify_identity: self.notify_identity.clone(),
             progress_tag: self.progress_tag.clone(),
+            scope_tag: topology::ProgressTag::default(),
             geometry_owner_keys: self.geometry_owner_keys.clone(),
             attributes: self.attributes.clone(),
             loop_uv_boxes: LoopUvBoxes::default(),
@@ -988,6 +1020,7 @@ impl Default for Brep {
             locked_bounding_box: None,
             notify_identity: IdentitySlot::default(),
             progress_tag: topology::ProgressTag::default(),
+            scope_tag: topology::ProgressTag::default(),
             geometry_owner_keys: std::collections::BTreeMap::new(),
             attributes: AttributeStore::default(),
             loop_uv_boxes: LoopUvBoxes::default(),
@@ -1749,6 +1782,11 @@ impl Brep {
     /// The tag naming this B-rep value for the notify records' seeding progress.
     pub(crate) fn progress_tag(&mut self) -> Arc<()> {
         self.progress_tag.get()
+    }
+
+    /// The tag naming this B-rep's arenas for the notify records' scoped reseeding.
+    pub(crate) fn scope_tag(&mut self) -> Arc<()> {
+        self.scope_tag.get()
     }
 
     /// Appends a region record as is (no validation).

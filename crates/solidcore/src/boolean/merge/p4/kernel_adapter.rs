@@ -70,6 +70,7 @@ fn cache_kernel(k: &Kernel, context: &Context) -> Kernel {
         memoize_curve_caches: k.memoize_curve_caches,
         fixes: k.fixes,
         notify_records: crate::topology::topology::NotifyRecords::new(),
+        arena_notify_records: crate::topology::topology::NotifyRecords::new(),
     }
 }
 

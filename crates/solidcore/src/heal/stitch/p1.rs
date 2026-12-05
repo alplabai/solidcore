@@ -2,6 +2,9 @@
 //! paired vertices and the coincident edges between them, face-pair stitching,
 //! consistent face orientation, and the `SM_API` stitch entry points.
 //!
+//! Modified by Alp Lab AB, 2026-12-05: `glue_edges_general` reseeds the arena notify
+//! records the kernel kept instead of seeding every object per call.
+//!
 //! Upstream: `source/SMLib/src/SmStitch.cpp`, `source/SMLib/inc/SmStitch.h`,
 //! `source/SM_API/src/SmApiBrep.cpp`.
 //!
@@ -2436,7 +2439,7 @@ pub(crate) fn glue_edges_general(
     inside_faceuses: Option<&[FaceuseId]>,
 ) -> Result<()> {
     // (not upstream) with `b`'s own attributes, given back afterwards
-    let mut state = crate::topology::brep::p2::ArenaNotifyState::with_attributes_of(b);
+    let mut state = crate::topology::brep::p2::ArenaNotifyState::with_attributes_of_scoped(k, b);
     let r = Context::with_notification_context(k, |k, context| {
         let mut env = state.env(Some(context));
         crate::topology::brep::p7::glue_edges_general(
@@ -2452,6 +2455,7 @@ pub(crate) fn glue_edges_general(
         )
     });
     let restored = state.restore_attributes(b);
+    state.keep_records_in(k);
     r??;
     restored
 }

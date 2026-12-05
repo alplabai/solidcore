@@ -447,6 +447,9 @@ pub(crate) mod fast_path_stats {
         ContainmentWalked,
         /// A loop the containment walk skipped.
         ContainmentSkipped,
+        /// A record a reseed of the notify records visited (seeded, reset, kept or
+        /// dropped).
+        RecordsVisited,
     }
 
     /// The counts of one thread since [`reset`].
@@ -457,6 +460,7 @@ pub(crate) mod fast_path_stats {
         pub(crate) nesting_decided: usize,
         pub(crate) containment_walked: usize,
         pub(crate) containment_skipped: usize,
+        pub(crate) records_visited: usize,
     }
 
     #[cfg(test)]
@@ -466,6 +470,7 @@ pub(crate) mod fast_path_stats {
             nesting_decided: 0,
             containment_walked: 0,
             containment_skipped: 0,
+            records_visited: 0,
         }) };
     }
 
@@ -479,6 +484,7 @@ pub(crate) mod fast_path_stats {
                 Counter::NestingDecided => &mut v.nesting_decided,
                 Counter::ContainmentWalked => &mut v.containment_walked,
                 Counter::ContainmentSkipped => &mut v.containment_skipped,
+                Counter::RecordsVisited => &mut v.records_visited,
             };
             *slot = slot.saturating_add(n);
             c.set(v);
@@ -570,6 +576,11 @@ pub struct Kernel {
     /// to the records of a fresh seeding, so it never carries state between edits.
     #[doc(hidden)]
     pub notify_records: crate::topology::topology::NotifyRecords,
+    /// Not upstream: the same for the heal path's arena-named edits
+    /// ([`ArenaNotifyState`](crate::topology::brep::p2::ArenaNotifyState)'s identities),
+    /// kept between edits so the next one reseeds only what changed.
+    #[doc(hidden)]
+    pub arena_notify_records: crate::topology::topology::NotifyRecords,
 }
 
 impl Default for Kernel {
@@ -592,6 +603,7 @@ impl Kernel {
             memoize_curve_caches: !cfg!(feature = "curve-memo-off"),
             fixes: UpstreamFixes::default(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
+            arena_notify_records: crate::topology::topology::NotifyRecords::new(),
         }
     }
 

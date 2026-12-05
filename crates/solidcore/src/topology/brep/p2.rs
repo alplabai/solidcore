@@ -1,6 +1,10 @@
 //! `SmBrep` queries, tolerance and topology construction, notifications and the
 //! geometry edits of plan unit `topology.brep_p2`.
 //!
+//! Modified by Alp Lab AB, 2026-12-05: [`ArenaNotifyState::with_attributes_of_scoped`]
+//! reseeds the records the kernel kept from the last such edit instead of seeding every
+//! object again.
+//!
 //! Upstream: `source/SMLib/src/SmBrep.cpp`, `source/SMLib/inc/SmBrep.h`.
 //!
 //! | Rust                         | Upstream                                  |
@@ -814,6 +818,31 @@ impl ArenaNotifyState {
         let mut state = Self::new(b);
         state.attributes = b.take_attributes();
         state
+    }
+
+    /// [`Self::with_attributes_of`] with the records the kernel kept from the last such
+    /// edit (`Kernel::arena_notify_records`) reseeded for `b`, visiting only what changed
+    /// since, instead of seeding every object: the records are the same. Pair of
+    /// [`Self::keep_records_in`], which hands them back to the kernel afterwards; with
+    /// `Kernel::fixes.disable_scoped_records` the records are seeded afresh.
+    pub(crate) fn with_attributes_of_scoped(k: &mut crate::kernel::Kernel, b: &mut Brep) -> Self {
+        if k.fixes.disable_scoped_records {
+            return Self::with_attributes_of(b);
+        }
+        let mut records = core::mem::take(&mut k.arena_notify_records);
+        super::p3::reseed_arena_records(&mut records, b, true);
+        Self {
+            records,
+            attributes: b.take_attributes(),
+        }
+    }
+
+    /// Hands this state's records back to `k` for the next scoped edit (pair of
+    /// [`Self::with_attributes_of_scoped`]).
+    pub(crate) fn keep_records_in(&mut self, k: &mut crate::kernel::Kernel) {
+        if !k.fixes.disable_scoped_records {
+            k.arena_notify_records = core::mem::take(&mut self.records);
+        }
     }
 
     /// Gives `b` the attributes this state's notifications left on its live objects
