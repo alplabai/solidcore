@@ -1565,4 +1565,226 @@ mod tests {
         }
         assert!(!b.editing_enabled());
     }
+
+    // ---- the face search of CreateFacesWithCurves ------------------------------------
+
+    /// A circle about `(x, y)` in the XY plane.
+    fn circle(x: f64, y: f64, r: f64) -> Curve {
+        let circle = crate::primitive::api_curves::create_circle(Point3::new(x, y, 0.0), r);
+        Curve::from(circle.unwrap())
+    }
+
+    /// The closed rectangle `[x0, x1] x [y0, y1]` as four line segments.
+    fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Curve> {
+        vec![
+            line([x0, y0, 0.0], [x1, y0, 0.0]),
+            line([x1, y0, 0.0], [x1, y1, 0.0]),
+            line([x1, y1, 0.0], [x0, y1, 0.0]),
+            line([x0, y1, 0.0], [x0, y0, 0.0]),
+        ]
+    }
+
+    /// The centres of `n` cells of a grid of side `ceil(sqrt(n))` cells of 10 units, and
+    /// that side (at least 1).
+    fn cell_centres(n: usize) -> (Vec<(f64, f64)>, usize) {
+        let side = (1..).find(|s| s * s >= n).unwrap_or(1);
+        let centres = (0..n)
+            .map(|i| (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0))
+            .collect();
+        (centres, side)
+    }
+
+    /// A rectangle with `n` circular holes of radius 2 on a grid.
+    fn holed_plate(n: usize) -> Vec<Curve> {
+        let (centres, side) = cell_centres(n);
+        let extent = 10.0 * side as f64;
+        let mut curves = rectangle(0.0, 0.0, extent, extent);
+        curves.extend(centres.iter().map(|&(x, y)| circle(x, y, 2.0)));
+        curves
+    }
+
+    /// A rectangle with `n` circular holes of radius 4 on a grid, each with a disc of
+    /// radius 2 in it (the discs first, the rectangle last: the reverse of the nesting).
+    /// A disc's start point lies in its hole's face, made after every earlier hole's.
+    fn plate_with_islands(n: usize) -> Vec<Curve> {
+        let (centres, side) = cell_centres(n);
+        let extent = 10.0 * side as f64;
+        let mut curves: Vec<Curve> = centres.iter().map(|&(x, y)| circle(x, y, 2.0)).collect();
+        curves.extend(centres.iter().map(|&(x, y)| circle(x, y, 4.0)));
+        curves.extend(rectangle(0.0, 0.0, extent, extent));
+        curves
+    }
+
+    /// Everything of `b` and `made` the face search could change, as text: the faces in
+    /// order, each one's loops and their edges, each edge's ends, interval, tolerance and
+    /// curve points, each vertex's point and tolerance, each face's surface at the middle
+    /// of its domain.
+    fn fingerprint(k: &Kernel, b: &Brep, made: &NewFaces) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        writeln!(s, "{:?} {:?}", made.faces, made.shell).unwrap();
+        for &f in b.face_list() {
+            let face = b.face(f).unwrap();
+            let surface = face.surface.as_ref().unwrap();
+            let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+            let middle = surface.evaluate_point(k, domain.mid()).unwrap();
+            write!(
+                s,
+                "face {f:?} tol {:?} rect {:?} domain {:?} middle {middle:?} loops",
+                face.tolerance, face.rectangular_trim, face.uv_domain
+            )
+            .unwrap();
+            for l in face2::loops(b, f, false, None).unwrap() {
+                write!(s, " {l:?}{:?}", loopuse::loop_edges(b, l).unwrap()).unwrap();
+            }
+            s.push('\n');
+        }
+        for &e in b.edge_list() {
+            let edge = b.edge(e).unwrap();
+            write!(
+                s,
+                "edge {e:?} {:?} {:?} tol {:?}",
+                edge.vertices, edge.interval, edge.tolerance
+            )
+            .unwrap();
+            let curve = edge.curve.as_ref().unwrap();
+            for t in [0.0, 0.25, 0.5, 1.0] {
+                let p = curve.evaluate_point(k, edge.interval.evaluate(t)).unwrap();
+                write!(s, " {p:?}").unwrap();
+            }
+            s.push('\n');
+        }
+        for &v in b.vertex_list() {
+            let vertex = b.vertex(v).unwrap();
+            writeln!(s, "vertex {v:?} {:?} tol {:?}", vertex.point, vertex.tolerance).unwrap();
+        }
+        s
+    }
+
+    /// `CreateFacesWithCurves` over the planar `curves` as `CreatePlanarFacesWith3DCurves`
+    /// calls it, with the face search `use_boxes` selects: the B-rep, the faces made, the
+    /// fingerprint and what the search cost.
+    fn make_planar(curves: &[Curve], use_boxes: bool) -> (Brep, NewFaces, String, FaceSearch) {
+        let mut k = Kernel::default();
+        let mut b = p3::new_brep(&mut k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
+        let region = b.infinite_region();
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let this_face = |f: FaceId| loopuse::notify_ref(EntityRef::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        let plane = Surface::create_plane_with_3d_curves(&mut k, curves, b.tolerance()).unwrap();
+        let ordered: Vec<Option<Curve>> = plane
+            .ordered_curves
+            .iter()
+            .map(|&ci| Some(curves[ci].clone_for_evaluation().unwrap()))
+            .collect();
+        let mut search = FaceSearch {
+            use_boxes,
+            classified: 0,
+            skipped: 0,
+        };
+        let made = create_faces_with_curves_searched(
+            &mut k,
+            &mut b,
+            region,
+            &plane.loop_counts,
+            Some(ordered),
+            &plane.orients,
+            Some(plane.plane),
+            &mut fenv,
+            &mut search,
+        )
+        .unwrap();
+        let print = fingerprint(&k, &b, &made);
+        (b, made, print, search)
+    }
+
+    /// The faces and edges are the same with and without the boxes, and the boxes only
+    /// pass over faces the full scan classified: both visit the same faces, up to the one
+    /// they stop at.
+    fn assert_same_with_and_without_boxes(curves: &[Curve]) -> (FaceSearch, FaceSearch) {
+        let (_, scanned_faces, scanned, full) = make_planar(curves, false);
+        let (_, boxed_faces, boxed, indexed) = make_planar(curves, true);
+        assert_eq!(scanned_faces, boxed_faces);
+        assert_eq!(scanned, boxed);
+        assert_eq!(full.skipped, 0);
+        assert_eq!(indexed.classified + indexed.skipped, full.classified);
+        (full, indexed)
+    }
+
+    #[test]
+    fn a_plate_with_holes_is_the_same_with_the_box_index_as_with_the_full_scan() {
+        for n in [0, 1, 7, 64] {
+            let (b, made, _, _) = make_planar(&holed_plate(n), true);
+            assert_eq!(made.faces.len(), 1, "{n} holes");
+            let face = *made.faces.first().unwrap();
+            assert_eq!(
+                face2::loops(&b, face, false, None).unwrap().len(),
+                n + 1,
+                "{n} holes"
+            );
+            assert_same_with_and_without_boxes(&holed_plate(n));
+        }
+    }
+
+    #[test]
+    fn nested_loops_in_any_order_are_the_same_with_the_box_index_as_with_the_full_scan() {
+        // a disc in a hole in a plate: the disc's start point is in a face made after
+        // the plate's, so the search passes over the other holes' faces
+        for n in [1, 7, 16] {
+            let (b, made, _, _) = make_planar(&plate_with_islands(n), true);
+            // the plate with its holes, and the discs
+            assert_eq!(made.faces.len(), 1 + n, "{n} islands");
+            let mut loops: Vec<usize> = made
+                .faces
+                .iter()
+                .map(|&f| face2::loops(&b, f, false, None).unwrap().len())
+                .collect();
+            loops.sort_unstable();
+            let mut expected = vec![1; n];
+            expected.push(n + 1);
+            assert_eq!(loops, expected, "{n} islands");
+            assert_same_with_and_without_boxes(&plate_with_islands(n));
+        }
+        // four levels, given innermost first and out of order
+        let mut curves = rectangle(-1.0, -1.0, 1.0, 1.0);
+        curves.push(circle(0.0, 0.0, 8.0));
+        curves.extend(rectangle(-10.0, -10.0, 10.0, 10.0));
+        curves.extend(rectangle(-5.0, -5.0, 5.0, 5.0));
+        curves.push(circle(0.0, 0.0, 2.0));
+        let (b, made, _, _) = make_planar(&curves, true);
+        assert_eq!(made.faces.len(), 3);
+        let mut loops: Vec<usize> = made
+            .faces
+            .iter()
+            .map(|&f| face2::loops(&b, f, false, None).unwrap().len())
+            .collect();
+        loops.sort_unstable();
+        assert_eq!(loops, [1, 2, 2]);
+        assert_same_with_and_without_boxes(&curves);
+    }
+
+    #[test]
+    fn the_classifications_of_the_face_search_grow_with_the_loops_not_their_square() {
+        let (_, small) = assert_same_with_and_without_boxes(&plate_with_islands(8));
+        let (full, large) = assert_same_with_and_without_boxes(&plate_with_islands(32));
+        // four times the loops: about four times the classifications, not sixteen
+        assert!(
+            large.classified < 6 * small.classified,
+            "{} classifications for 32 islands, {} for 8",
+            large.classified,
+            small.classified
+        );
+        assert!(
+            large.classified < full.classified,
+            "{} with the boxes, {} without",
+            large.classified,
+            full.classified
+        );
+    }
 }
