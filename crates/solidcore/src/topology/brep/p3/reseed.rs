@@ -209,3 +209,101 @@ fn cross_check(records: &topo::NotifyRecords, b: &Brep, scheme: &Scheme<'_>) {
         "the scoped reseed of the notify records differs from the full one"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use crate::curve::curve::Curve;
+    use crate::kernel::{fast_path_stats, Kernel};
+    use crate::math::{Point3, Vec3};
+    use crate::primitive::api_curves::{create_circle, create_line_segment};
+    use crate::sweep::api_brep::create_linear_sweep;
+    use crate::topology::loopuse;
+    use crate::topology::Brep;
+
+    /// A rectangle with `n` circular holes of radius 2 on a grid of 10-unit cells.
+    fn holed_plate(n: usize) -> Vec<Curve> {
+        let side = (1..).find(|s| s * s >= n).unwrap_or(1);
+        let extent = 10.0 * side as f64;
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(
+                create_line_segment(Point3::new(a[0], a[1], 0.0), Point3::new(b[0], b[1], 0.0))
+                    .unwrap(),
+            )
+        };
+        let mut curves = vec![
+            line([0.0, 0.0], [extent, 0.0]),
+            line([extent, 0.0], [extent, extent]),
+            line([extent, extent], [0.0, extent]),
+            line([0.0, extent], [0.0, 0.0]),
+        ];
+        curves.extend((0..n).map(|i| {
+            let (x, y) = (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0);
+            Curve::from(create_circle(Point3::new(x, y, 0.0), 2.0).unwrap())
+        }));
+        curves
+    }
+
+    /// The kernel and B-rep of the sweep of the plate with `n` holes (it stitches its
+    /// side walls and caps), and the records the notify records' reseeds visited.
+    fn sweep(n: usize, scoped: bool) -> (Kernel, Brep, usize) {
+        let mut k = Kernel::default();
+        k.fixes.disable_scoped_records = !scoped;
+        let curves = holed_plate(n);
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        fast_path_stats::reset();
+        let b = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 2.0, true).unwrap();
+        (k, b, fast_path_stats::read().records_visited)
+    }
+
+    /// The topology of `b` with every arena id, and its attributes, as text.
+    fn print(b: &Brep) -> String {
+        let mut s = String::new();
+        for &f in b.face_list() {
+            write!(s, "face {f:?}").unwrap();
+            for l in crate::topology::face::p2::loops(b, f, false, None).unwrap() {
+                write!(s, " {l:?}{:?}", loopuse::loop_edges(b, l).unwrap()).unwrap();
+            }
+            s.push('\n');
+        }
+        for &e in b.edge_list() {
+            let edge = b.edge(e).unwrap();
+            writeln!(s, "edge {e:?} {:?} {:?}", edge.vertices, edge.interval).unwrap();
+        }
+        for &v in b.vertex_list() {
+            let vertex = b.vertex(v).unwrap();
+            writeln!(s, "vertex {v:?} {:?}", vertex.point).unwrap();
+        }
+        write!(s, "{:?}", b.attribute_store()).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_sweep_is_the_same_with_the_scoped_records_as_without() {
+        for n in [0, 1, 7, 64] {
+            let (on_k, on_b, _) = sweep(n, true);
+            let (off_k, off_b, _) = sweep(n, false);
+            assert_eq!(print(&on_b), print(&off_b), "{n} holes");
+            assert_eq!(on_k.notify_records, off_k.notify_records, "{n} holes");
+            assert_eq!(on_k.notify_records.len(), off_k.notify_records.len());
+        }
+    }
+
+    #[test]
+    fn the_records_a_sweep_visits_grow_with_the_holes_not_their_square() {
+        let (_, _, small) = sweep(16, true);
+        let (_, _, large) = sweep(64, true);
+        let (_, _, unscoped) = sweep(64, false);
+        assert!(small > 0, "a sweep reseeded nothing");
+        // four times the holes: about four times the records, not sixteen
+        assert!(
+            large < 6 * small,
+            "{large} records for 64 holes, {small} for 16"
+        );
+        assert!(
+            large < unscoped,
+            "{large} records with the scoped reseed, {unscoped} without"
+        );
+    }
+}
