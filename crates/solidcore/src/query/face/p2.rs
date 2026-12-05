@@ -6,6 +6,9 @@
 //! Upstream: `source/SMLib/src/SmFace.cpp`, `source/SMLib/src/SmProtoTopology.cpp`,
 //! `source/SMLib/inc/SmProtoTopology.h`.
 //!
+//! Modified by Alp Lab AB, 2026-12-05: the loop containment walk of `PointClassify` passes
+//! over an inner loop of a planar face whose boxes exclude the point (`LoopSkip`).
+//!
 //! | Rust                                  | Upstream                                          |
 //! |---------------------------------------|---------------------------------------------------|
 //! | [`point_classify`], [`point_classify_prepared`], [`PointClassifyOptions`] | `SmFace::PointClassify` |
@@ -149,6 +152,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::point_set::PointContainment;
 use crate::geom::tree::{NodeClass, NodeData};
+use crate::geom::vector3d::sqrt;
 use crate::intersect::curve_class::p1::{src_zone_tol_3d_of, CurveClassification};
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
@@ -159,7 +163,7 @@ use crate::intersect::curve_class::p9::{
 use crate::intersect::point_class::{
     ClassGeometry, ClassObject, ClassObjectKind, PointClassType, PointClassification,
 };
-use crate::kernel::Kernel;
+use crate::kernel::{FastPaths, Kernel};
 use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::r#loop::{contains_uv_point_with_topology, UvContainment};
@@ -176,7 +180,7 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::loopuse;
 use crate::topology::loopuse::QueryTopology;
 use crate::topology::proto_topology::{ProtoTopologyManager, ProtoVertex};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, VertexId, VertexuseId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, LoopUvBox, VertexId, VertexuseId};
 
 const OP_CLASSIFY: &str = "query::face::p2::point_classify";
 const OP_CURVE: &str = "query::face::p2::curve_on_classify";
@@ -1191,9 +1195,31 @@ fn point_classify_with_topology(
     // Get tolerance
     let tol_3d = max2(face_tolerance, pc.tolerance());
 
+    // The loops the walk may pass over by their boxes (see `LoopSkip`): only on a plane,
+    // and not for a caller's own loop list, whose outer loop may be missing
+    let skip = if k.fast_paths.containment && !tgt_loops_only {
+        LoopSkip::new(k, surface, uv)
+    } else {
+        None
+    };
+
     // For every loop: check containment
     for l in loops {
         let is_outer = Some(l) == outer_loop;
+
+        // An inner loop the point is far from is outside it
+        if let (false, Some(skip)) = (is_outer, skip.as_ref()) {
+            if skip.excludes(k, b, l) {
+                FastPaths::tick(&k.fast_paths.containment_skipped);
+                // what the walk of that loop would leave (`type_inner` is read after the
+                // loops for a caller's own loop list only, which is never skipped)
+                type_inner = PointContainment::Outside;
+                #[cfg(debug_assertions)]
+                LoopSkip::cross_check(k, b, l, surface, uv, tol_3d);
+                continue;
+            }
+        }
+        FastPaths::tick(&k.fast_paths.containment_walked);
 
         // check TargetPoint containment
         let UvContainment {
@@ -1254,6 +1280,181 @@ fn point_classify_with_topology(
         code: SM_ERR,
         entity: Some(this),
     })
+}
+
+/// The inner loops the containment walk of [`point_classify_with_topology`] may pass over
+/// for a point of a planar face (the fast path of `Kernel::fast_paths`).
+///
+/// [`contains_uv_point_with_topology`] of a loop answers `Inside` or `OnBoundary` only
+/// when (a) the point's surface point lies within an edge's tolerance of the edge
+/// curve, (b) a UV trim curve passes within the walk's UV tolerance of the UV point, or
+/// (c) the trim curves wind round it; and `Err` only from a missing trim, a missing
+/// link, or a curve evaluation. A point outside the loop's UV box grown by every
+/// tolerance zone of the walk (the face's and the loop's edges' zone tolerances, mapped
+/// to the parameters through the plane's smallest stretch, and the walk's own floor) is
+/// within none of (b); a quadrant walk of a closed loop round a point left of, right of,
+/// above or below all of it winds 0, so (c) is not met; and a surface point outside the
+/// box of the loop's edge curves grown by the same zones is within none of (a). The
+/// zones are taken ten times over for the deviation of an edge's trim from its curve, which
+/// the drop keeps within the face's tolerance. Not skipped: a loop with any edge use
+/// that has no UV trim curve yet (the walk makes it: its side effect and its order are
+/// the original's), any edge that is not a line or an ellipse, a point on a boundary
+/// of the surface's natural domain (the walk then reads the loop's corners), a surface
+/// that is not a plane, a read-only topology (which makes no trim and keeps no box),
+/// and the outer loop (its answer ends the walk).
+///
+/// The boxes are memoised per loop in the B-rep ([`crate::topology::LoopUvBoxes`]),
+/// which drops a box when the loop, its loop use, an edge use or an edge it was read
+/// from is written or removed. The enumeration of the face's loops and vertices stays
+/// O(k) per call.
+struct LoopSkip {
+    uv: Point2,
+    point_3d: Point3,
+    /// The smallest stretch of the plane: a 3D length `d` spans at most `d / sigma_min`
+    /// of the parameters.
+    sigma_min: f64,
+    natural: Extent2d,
+}
+
+impl LoopSkip {
+    fn new(k: &Kernel, surface: &Surface, uv: Point2) -> Option<Self> {
+        if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            return None;
+        }
+        let point_3d = surface.evaluate_point(k, uv).ok()?;
+        let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, false, false).ok()?;
+        // the smaller eigenvalue of [du.du du.dv; du.dv dv.dv], halved in the root
+        let half_sum = (du.length_squared() + dv.length_squared()) / 2.0;
+        let half_diff = (du.length_squared() - dv.length_squared()) / 2.0;
+        let cross = du.dot(dv);
+        let smallest = half_sum - sqrt(half_diff * half_diff + cross * cross);
+        if smallest.is_nan() || smallest <= EFF_ZERO {
+            return None;
+        }
+        Some(Self {
+            uv,
+            point_3d,
+            sigma_min: 0.5 * sqrt(smallest),
+            natural: surface.natural_uv_domain_with_nurb(k).ok()?,
+        })
+    }
+
+    /// Whether the walk of the inner loop `l` can be passed over (see the type).
+    fn excludes(&self, k: &Kernel, b: &mut QueryTopology<'_>, l: LoopId) -> bool {
+        let QueryTopology::Mutable(brep) = b else {
+            return false;
+        };
+        if brep.loop_uv_boxes().get(l).is_none() {
+            let Some(entry) = loop_uv_box(k, brep, l) else {
+                return false;
+            };
+            brep.loop_uv_boxes_mut().store(l, entry);
+        }
+        let Some(entry) = brep.loop_uv_boxes().get(l) else {
+            return false;
+        };
+        let Some(face_tolerance) = loop_face_tolerance(brep, l) else {
+            return false;
+        };
+        let zone = face_tolerance + entry.max_edge_tolerance;
+        let uv_margin = 10.0 * (zone / self.sigma_min + EFF_ZERO * 100.0);
+        let space_margin = 10.0 * (zone + EFF_ZERO * 100.0);
+        if self.natural.point_boundaries(self.uv, uv_margin) != 0 {
+            return false;
+        }
+        let (low, high) = (entry.uv_box.min, entry.uv_box.max);
+        let outside_trims = self.uv.x < low.x - uv_margin
+            || self.uv.x > high.x + uv_margin
+            || self.uv.y < low.y - uv_margin
+            || self.uv.y > high.y + uv_margin;
+        outside_trims && !entry.edge_box.contains_point(self.point_3d, space_margin)
+    }
+
+    /// Debug builds run the walk of a loop that was passed over and check it left the
+    /// loop `Outside` or `Unknown`, without error. Every edge use of the loop has its trim
+    /// (`excludes` found its box), so the walk makes nothing and changes nothing: what
+    /// is checked is the answer, not the order of side effects (a loop with a missing trim
+    /// is never passed over, so those keep the original order).
+    #[cfg(debug_assertions)]
+    fn cross_check(
+        k: &Kernel,
+        b: &mut QueryTopology<'_>,
+        l: LoopId,
+        surface: &Surface,
+        uv: Point2,
+        tol_3d: f64,
+    ) {
+        let walked = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d);
+        debug_assert!(
+            matches!(
+                &walked,
+                Ok(c) if !matches!(c.containment, PointContainment::Inside | PointContainment::OnBoundary)
+            ),
+            "the containment walk of {l:?} was passed over by its boxes but answered {walked:?}"
+        );
+    }
+}
+
+/// The box of the UV trim curves and of the edge curves of the loop `l`, with what it
+/// was read from, when every edge use has its trim already and every edge is a line or
+/// an ellipse (the curves whose point drop the walk does not leave to a generic solve).
+fn loop_uv_box(k: &Kernel, b: &Brep, l: LoopId) -> Option<LoopUvBox> {
+    use crate::nurbs::b_spline_curve::BoundingBoxRequest;
+    let req = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let loopuse = b.loop_(l).ok()?.loopuse?;
+    let uses = eu1::loopuse_edgeuses(b, loopuse).ok()?;
+    if uses.is_empty() {
+        return None;
+    }
+    let (mut uv_box, mut edge_box) = (Extent3d::new(), Extent3d::new());
+    let mut max_edge_tolerance = 0.0;
+    let (mut edgeuses, mut edges) = (Vec::new(), Vec::new());
+    for eu in uses {
+        let edge_id = eu1::edge(b, eu).ok()??;
+        let edge = b.edge(edge_id).ok()?;
+        let curve = edge.curve.as_ref()?;
+        if !matches!(curve.kind(), CurveKind::Line(_) | CurveKind::Ellipse(_)) {
+            return None;
+        }
+        // the trim may be the mate's: both edge uses are read from
+        let (trim, holder) = eu1::uv_trim_curve(b, eu).ok()?;
+        let (trim, holder) = (trim?, holder?);
+        let trim_box = trim
+            .calculate_bounding_box(k, &edge.interval, req, true)
+            .ok()?
+            .normal?;
+        let curve_box = curve
+            .calculate_bounding_box(k, &edge.interval, req, true)
+            .ok()?
+            .normal?;
+        uv_box = uv_box.union(&trim_box);
+        edge_box = edge_box.union(&curve_box);
+        max_edge_tolerance = max2(max_edge_tolerance, edge.tolerance);
+        edgeuses.push(eu);
+        edgeuses.push(holder);
+        edges.push(edge_id);
+    }
+    Some(LoopUvBox::new(
+        uv_box,
+        edge_box,
+        max_edge_tolerance,
+        loopuse,
+        edgeuses,
+        edges,
+    ))
+}
+
+/// The tolerance of the face `l` is in, as the containment walk reads it (the loop's
+/// loop use, its face use, its face).
+fn loop_face_tolerance(b: &Brep, l: LoopId) -> Option<f64> {
+    let loopuse = b.loop_(l).ok()?.loopuse?;
+    let faceuse = b.loopuse(loopuse).ok()?.faceuse?;
+    let face = b.faceuse(faceuse).ok()?.face?;
+    Some(b.face(face).ok()?.tolerance)
 }
 
 /// The on-boundary exit of [`point_classify`]: the edge, its parameter, the gap from

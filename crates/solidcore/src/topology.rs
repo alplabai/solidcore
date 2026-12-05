@@ -1,5 +1,9 @@
 //! Arena-based B-rep topology with typed ids.
 //!
+//! Modified by Alp Lab AB, 2026-12-05: a per-B-rep memo of the boxes of the loops' UV trim
+//! curves (`LoopUvBoxes`), stamped by the write accessors of loops, loop uses, edge
+//! uses and edges, for the loop containment walk of `PointClassify`.
+//!
 //! Upstream: `source/SMLib/inc/SmBrep.h`, `SmRegion.h`, `SmShell.h`, `SmFace.h`,
 //! `SmLoop.h`, `SmEdge.h`, `SmVertex.h`, the use records `SmFaceuse.h`, `SmLoopuse.h`,
 //! `SmEdgeuse.h`, `SmVertexuse.h`, and `SmTopology.h` / `SmOwningTopology.h`.
@@ -699,6 +703,120 @@ pub enum NamingScheme {
     Arena,
 }
 
+/// The box of a loop's UV trim curves, with what it was computed from (see
+/// [`LoopUvBoxes`]).
+#[derive(Debug, Clone)]
+pub(crate) struct LoopUvBox {
+    /// The box of the loop's UV trim curves over their edges' intervals (`x` and `y` are
+    /// the parameters).
+    pub(crate) uv_box: Extent3d,
+    /// The box of the loop's edge curves over their intervals.
+    pub(crate) edge_box: Extent3d,
+    /// The largest tolerance of the loop's edges.
+    pub(crate) max_edge_tolerance: f64,
+    loopuse: LoopuseId,
+    edgeuses: Vec<EdgeuseId>,
+    edges: Vec<EdgeId>,
+    built: u64,
+}
+
+impl LoopUvBox {
+    /// A box of the loop use `loopuse`'s trims, read from the edge uses `edgeuses` (and
+    /// the edge uses that hold their trims) and the edges `edges`: every record whose
+    /// change must drop it.
+    pub(crate) fn new(
+        uv_box: Extent3d,
+        edge_box: Extent3d,
+        max_edge_tolerance: f64,
+        loopuse: LoopuseId,
+        edgeuses: Vec<EdgeuseId>,
+        edges: Vec<EdgeId>,
+    ) -> Self {
+        Self {
+            uv_box,
+            edge_box,
+            max_edge_tolerance,
+            loopuse,
+            edgeuses,
+            edges,
+            built: 0,
+        }
+    }
+}
+
+/// (not upstream) A per-B-rep memo of [`LoopUvBox`]es, for the loop containment walk of
+/// `PointClassify` (`query::face::p2`), which skips a loop whose box excludes the point.
+///
+/// A box is current while none of the records it was read from was touched since it was
+/// stored: the loop, its loop use, its edge uses (and the edge uses that hold their
+/// trims) and its edges. Every write access to those four kinds of record
+/// ([`Brep::loop_mut`], [`Brep::loopuse_mut`], [`Brep::edgeuse_mut`], [`Brep::edge_mut`])
+/// and every removal of one stamps it, and ids are never reused, so a stale box is never
+/// found. The B-rep's own arenas are private to this module, which holds every such
+/// access. A clone starts with no boxes.
+#[derive(Debug, Default)]
+pub(crate) struct LoopUvBoxes {
+    clock: u64,
+    loops: Vec<u64>,
+    loopuses: Vec<u64>,
+    edgeuses: Vec<u64>,
+    edges: Vec<u64>,
+    boxes: std::collections::BTreeMap<LoopId, LoopUvBox>,
+}
+
+impl LoopUvBoxes {
+    fn stamp(stamps: &mut Vec<u64>, index: u32, clock: u64) {
+        let index = index as usize;
+        if stamps.len() <= index {
+            stamps.resize(index + 1, 0);
+        }
+        if let Some(slot) = stamps.get_mut(index) {
+            *slot = clock;
+        }
+    }
+
+    fn touch_loop(&mut self, id: LoopId) {
+        self.clock += 1;
+        Self::stamp(&mut self.loops, id.index(), self.clock);
+    }
+
+    fn touch_loopuse(&mut self, id: LoopuseId) {
+        self.clock += 1;
+        Self::stamp(&mut self.loopuses, id.index(), self.clock);
+    }
+
+    fn touch_edgeuse(&mut self, id: EdgeuseId) {
+        self.clock += 1;
+        Self::stamp(&mut self.edgeuses, id.index(), self.clock);
+    }
+
+    fn touch_edge(&mut self, id: EdgeId) {
+        self.clock += 1;
+        Self::stamp(&mut self.edges, id.index(), self.clock);
+    }
+
+    /// The box stored for `l`, when no record it was read from was touched since.
+    pub(crate) fn get(&self, l: LoopId) -> Option<&LoopUvBox> {
+        let entry = self.boxes.get(&l)?;
+        let newer = |stamps: &[u64], index: u32| {
+            stamps
+                .get(index as usize)
+                .is_some_and(|&stamp| stamp > entry.built)
+        };
+        let current = !newer(&self.loops, l.index())
+            && !newer(&self.loopuses, entry.loopuse.index())
+            && !entry.edgeuses.iter().any(|e| newer(&self.edgeuses, e.index()))
+            && !entry.edges.iter().any(|e| newer(&self.edges, e.index()));
+        current.then_some(entry)
+    }
+
+    /// Stores the box of `l`, read from the records as they are now.
+    pub(crate) fn store(&mut self, l: LoopId, mut entry: LoopUvBox) {
+        entry.built = self.clock;
+        self.boxes.insert(l, entry);
+    }
+}
+
 /// A boundary representation (`SmBrep`): arenas of shells, faces, loops, edges and
 /// vertices linked by typed ids.
 #[derive(Debug)]
@@ -779,6 +897,9 @@ pub struct Brep {
     /// kernel's attributes on its faces, edges, ... (keyed by the B-rep-local
     /// [`loopuse::notify_ref`] identity of each entity). A clone copies them.
     attributes: AttributeStore,
+    /// (not upstream) The boxes of the loops' UV trim curves ([`LoopUvBoxes`]); a clone
+    /// starts without any.
+    loop_uv_boxes: LoopUvBoxes,
 }
 
 /// A copy of the arenas whose curves and surfaces have no owner (the geometry's copy
@@ -831,6 +952,7 @@ impl Brep {
             progress_tag: self.progress_tag.clone(),
             geometry_owner_keys: self.geometry_owner_keys.clone(),
             attributes: self.attributes.clone(),
+            loop_uv_boxes: LoopUvBoxes::default(),
         }
     }
 }
@@ -868,6 +990,7 @@ impl Default for Brep {
             progress_tag: topology::ProgressTag::default(),
             geometry_owner_keys: std::collections::BTreeMap::new(),
             attributes: AttributeStore::default(),
+            loop_uv_boxes: LoopUvBoxes::default(),
         }
     }
 }
@@ -1195,6 +1318,16 @@ impl Brep {
         &self.faces
     }
 
+    /// (not upstream) The memo of the boxes of the loops' UV trim curves.
+    pub(crate) const fn loop_uv_boxes(&self) -> &LoopUvBoxes {
+        &self.loop_uv_boxes
+    }
+
+    /// (not upstream) The memo of the boxes of the loops' UV trim curves, to store one.
+    pub(crate) fn loop_uv_boxes_mut(&mut self) -> &mut LoopUvBoxes {
+        &mut self.loop_uv_boxes
+    }
+
     /// All loops.
     #[must_use]
     pub fn loops(&self) -> &Arena<LoopId, Loop> {
@@ -1329,6 +1462,7 @@ impl Brep {
 
     /// Mutable access to the loop `id`.
     pub fn loop_mut(&mut self, id: LoopId) -> Result<&mut Loop> {
+        self.loop_uv_boxes.touch_loop(id);
         self.loops
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::loop_mut", id))
@@ -1336,6 +1470,7 @@ impl Brep {
 
     /// Mutable access to the edge `id`.
     pub fn edge_mut(&mut self, id: EdgeId) -> Result<&mut Edge> {
+        self.loop_uv_boxes.touch_edge(id);
         self.edges
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::edge_mut", id))
@@ -1364,6 +1499,7 @@ impl Brep {
 
     /// Mutable access to the loop use `id`.
     pub fn loopuse_mut(&mut self, id: LoopuseId) -> Result<&mut Loopuse> {
+        self.loop_uv_boxes.touch_loopuse(id);
         self.loopuses
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::loopuse_mut", id))
@@ -1371,6 +1507,7 @@ impl Brep {
 
     /// Mutable access to the edge use `id`.
     pub fn edgeuse_mut(&mut self, id: EdgeuseId) -> Result<&mut Edgeuse> {
+        self.loop_uv_boxes.touch_edgeuse(id);
         self.edgeuses
             .get_mut(id)
             .ok_or_else(|| not_found("topology::Brep::edgeuse_mut", id))
@@ -1733,6 +1870,7 @@ impl Brep {
 
     /// Deletes a loop record (upstream `delete`; no unlinking).
     pub fn remove_loop_record(&mut self, id: LoopId) -> Result<Loop> {
+        self.loop_uv_boxes.touch_loop(id);
         self.loops
             .remove(id)
             .ok_or_else(|| not_found("topology::Brep::remove_loop_record", id))
@@ -1741,6 +1879,7 @@ impl Brep {
     /// Deletes an edge record (upstream `m_pEdgeListHead->Remove` and `delete`): the
     /// edge leaves the B-rep's edge list; no other unlinking.
     pub fn remove_edge_record(&mut self, id: EdgeId) -> Result<Edge> {
+        self.loop_uv_boxes.touch_edge(id);
         let edge = self
             .edges
             .remove(id)
@@ -1770,6 +1909,7 @@ impl Brep {
 
     /// Deletes a loop use record (upstream `delete`; no unlinking).
     pub fn remove_loopuse_record(&mut self, id: LoopuseId) -> Result<Loopuse> {
+        self.loop_uv_boxes.touch_loopuse(id);
         self.loopuses
             .remove(id)
             .ok_or_else(|| not_found("topology::Brep::remove_loopuse_record", id))
@@ -1777,6 +1917,7 @@ impl Brep {
 
     /// Deletes an edge use record (upstream `delete`; no unlinking).
     pub fn remove_edgeuse_record(&mut self, id: EdgeuseId) -> Result<Edgeuse> {
+        self.loop_uv_boxes.touch_edgeuse(id);
         let record = self
             .edgeuses
             .remove(id)
