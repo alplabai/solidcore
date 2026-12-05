@@ -1588,7 +1588,7 @@ mod tests {
     /// The centres of `n` cells of a grid of side `ceil(sqrt(n))` cells of 10 units, and
     /// that side (at least 1).
     fn cell_centres(n: usize) -> (Vec<(f64, f64)>, usize) {
-        let side = (1..).find(|s| s * s >= n).unwrap_or(1);
+        let side = (1..=n.max(1)).find(|s| s * s >= n).unwrap_or(1);
         let centres = (0..n)
             .map(|i| (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0))
             .collect();
@@ -1698,7 +1698,7 @@ mod tests {
             marks: &mut marks,
             this_face: &this_face,
         };
-        let plane = Surface::create_plane_with_3d_curves(&mut k, curves, b.tolerance()).unwrap();
+        let plane = Surface::create_plane_with_3d_curves(&k, curves, b.tolerance()).unwrap();
         let ordered: Vec<Option<Curve>> = plane
             .ordered_curves
             .iter()

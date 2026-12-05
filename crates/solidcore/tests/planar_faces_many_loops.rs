@@ -48,7 +48,7 @@ fn circle(x: f64, y: f64, r: f64) -> Curve {
 /// The centres of `n` cells (10 units square) of a grid `side` cells across, `side`
 /// being at least 1.
 fn cells(n: usize) -> (Vec<(f64, f64)>, usize) {
-    let side = (1..).find(|s| s * s >= n).unwrap_or(1);
+    let side = (1..=n.max(1)).find(|s| s * s >= n).unwrap_or(1);
     let centres = (0..n)
         .map(|i| (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0))
         .collect();

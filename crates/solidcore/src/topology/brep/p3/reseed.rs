@@ -224,7 +224,7 @@ mod tests {
 
     /// A rectangle with `n` circular holes of radius 2 on a grid of 10-unit cells.
     fn holed_plate(n: usize) -> Vec<Curve> {
-        let side = (1..).find(|s| s * s >= n).unwrap_or(1);
+        let side = (1..=n.max(1)).find(|s| s * s >= n).unwrap_or(1);
         let extent = 10.0 * side as f64;
         let line = |a: [f64; 2], b: [f64; 2]| {
             Curve::from(
