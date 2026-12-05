@@ -931,7 +931,7 @@ pub struct Brep {
     /// (not upstream) Names this B-rep's arenas for the notify records' scoped reseeding
     /// (`topology::brep::p3`): a clone is another value without one, and a rollback
     /// ([`Brep::restore_from`]) does not keep it, since it puts back older arenas.
-    scope_tag: topology::ProgressTag,
+    scope_tag: topology::ScopeTag,
     /// Edge/face/edge-use identities supplied when their geometry was bound. These
     /// record producer provenance; they are never inferred from an opaque geometry
     /// owner.
@@ -993,7 +993,7 @@ impl Brep {
             locked_bounding_box: self.locked_bounding_box,
             notify_identity: self.notify_identity.clone(),
             progress_tag: self.progress_tag.clone(),
-            scope_tag: topology::ProgressTag::default(),
+            scope_tag: topology::ScopeTag::default(),
             geometry_owner_keys: self.geometry_owner_keys.clone(),
             attributes: self.attributes.clone(),
             loop_uv_boxes: LoopUvBoxes::default(),
@@ -1032,7 +1032,7 @@ impl Default for Brep {
             locked_bounding_box: None,
             notify_identity: IdentitySlot::default(),
             progress_tag: topology::ProgressTag::default(),
-            scope_tag: topology::ProgressTag::default(),
+            scope_tag: topology::ScopeTag::default(),
             geometry_owner_keys: std::collections::BTreeMap::new(),
             attributes: AttributeStore::default(),
             loop_uv_boxes: LoopUvBoxes::default(),

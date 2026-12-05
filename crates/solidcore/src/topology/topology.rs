@@ -382,6 +382,26 @@ impl ProgressTag {
     }
 }
 
+/// (not upstream) Names one B-rep's arenas for the notify records' scoped reseeding: a
+/// [`ProgressTag`] whose debug output shows none of it. A rollback puts back older
+/// arenas without the tag, so a refused operation must leave the same dump whether a
+/// tag was made or not.
+#[derive(Clone, Default)]
+pub(crate) struct ScopeTag(ProgressTag);
+
+impl core::fmt::Debug for ScopeTag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ScopeTag")
+    }
+}
+
+impl ScopeTag {
+    /// The arenas' tag, made on first use.
+    pub(crate) fn get(&mut self) -> Arc<()> {
+        self.0.get()
+    }
+}
+
 impl std::ops::Deref for NotifyRecords {
     type Target = BTreeMap<ObjectKey, Topology>;
     fn deref(&self) -> &Self::Target {
