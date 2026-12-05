@@ -531,7 +531,9 @@ impl NotifyRecords {
             .progress
             .iter()
             .position(|p| p.id == id && Arc::ptr_eq(&p.instance, &instance));
-        let Self { map, progress } = self;
+        // `scope`/`dirty` are not touched: seeding only adds records, and
+        // `seed_records_once` reports each added key through `note_added`.
+        let Self { map, progress, .. } = self;
         let p = if let Some(at) = at {
             progress.get_mut(at)
         } else {

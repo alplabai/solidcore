@@ -825,7 +825,7 @@ impl ArenaNotifyState {
     /// since, instead of seeding every object: the records are the same. Pair of
     /// [`Self::keep_records_in`], which hands them back to the kernel afterwards; with
     /// `Kernel::fixes.disable_scoped_records` the records are seeded afresh.
-    pub(crate) fn with_attributes_of_scoped(k: &mut crate::kernel::Kernel, b: &mut Brep) -> Self {
+    pub(crate) fn with_attributes_of_scoped(k: &mut Kernel, b: &mut Brep) -> Self {
         if k.fixes.disable_scoped_records {
             return Self::with_attributes_of(b);
         }
@@ -839,7 +839,7 @@ impl ArenaNotifyState {
 
     /// Hands this state's records back to `k` for the next scoped edit (pair of
     /// [`Self::with_attributes_of_scoped`]).
-    pub(crate) fn keep_records_in(&mut self, k: &mut crate::kernel::Kernel) {
+    pub(crate) fn keep_records_in(&mut self, k: &mut Kernel) {
         if !k.fixes.disable_scoped_records {
             k.arena_notify_records = core::mem::take(&mut self.records);
         }
