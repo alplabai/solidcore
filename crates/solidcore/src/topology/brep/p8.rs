@@ -1609,6 +1609,25 @@ mod tests {
         curves
     }
 
+    /// The same plate with analytic circles for holes: the containment walk passes over
+    /// only loops of lines and ellipses, so these are the holes it can skip (the
+    /// B-spline circles of [`holed_plate`] it always walks).
+    fn analytic_holed_plate(n: usize) -> Vec<Curve> {
+        let k = Kernel::default();
+        let (centres, side) = cell_centres(n);
+        let extent = 10.0 * side as f64;
+        let mut curves = rectangle(0.0, 0.0, extent, extent);
+        curves.extend(centres.iter().map(|&(x, y)| {
+            let circle = crate::primitive::api_curves::create_analytic_circle(
+                &k,
+                Point3::new(x, y, 0.0),
+                2.0,
+            );
+            Curve::from(circle.unwrap())
+        }));
+        curves
+    }
+
     /// A rectangle with `n` circular holes of radius 4 on a grid, each with a disc of
     /// radius 2 in it (the discs first, the rectangle last: the reverse of the nesting).
     /// A disc's start point lies in its hole's face, made after every earlier hole's.
@@ -1862,6 +1881,7 @@ mod tests {
     fn a_plate_with_holes_is_the_same_with_the_fast_paths_as_without() {
         for n in [0, 1, 7, 64] {
             assert_same_with_and_without_fast_paths(&holed_plate(n));
+            assert_same_with_and_without_fast_paths(&analytic_holed_plate(n));
         }
     }
 
@@ -1880,8 +1900,10 @@ mod tests {
         let work = |c: &crate::kernel::fast_path_stats::Counts| {
             c.nesting_classified + c.containment_walked
         };
-        let (_, small) = assert_same_with_and_without_fast_paths(&holed_plate(16));
-        let (full, large) = assert_same_with_and_without_fast_paths(&holed_plate(64));
+        // (analytic holes: the containment walk can pass over only loops of lines and
+        // ellipses)
+        let (_, small) = assert_same_with_and_without_fast_paths(&analytic_holed_plate(16));
+        let (full, large) = assert_same_with_and_without_fast_paths(&analytic_holed_plate(64));
         assert!(
             large.nesting_decided > 0 && large.containment_skipped > 0,
             "the fast paths decided {} nestings and skipped {} loops of 64 holes",

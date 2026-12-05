@@ -780,8 +780,10 @@ impl LoopUvBox {
 /// ([`Brep::loop_mut`], [`Brep::loopuse_mut`], [`Brep::edgeuse_mut`], [`Brep::edge_mut`])
 /// and every removal of one stamps it, and ids are never reused, so a stale box is never
 /// found. The B-rep's own arenas are private to this module, which holds every such
-/// access. A clone starts with no boxes.
-#[derive(Debug, Default)]
+/// access. A clone starts with no boxes. Like a curve's memo, it is not part of the
+/// B-rep's observable state, so its debug output shows none of it: an operation that
+/// reads boxes, or is refused after touching records, leaves the same dump.
+#[derive(Default)]
 pub(crate) struct LoopUvBoxes {
     clock: u64,
     loops: Vec<u64>,
@@ -789,6 +791,13 @@ pub(crate) struct LoopUvBoxes {
     edgeuses: Vec<u64>,
     edges: Vec<u64>,
     boxes: std::collections::BTreeMap<LoopId, LoopUvBox>,
+}
+
+impl core::fmt::Debug for LoopUvBoxes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the B-rep's observable state
+        f.write_str("LoopUvBoxes")
+    }
 }
 
 impl LoopUvBoxes {
