@@ -2,6 +2,10 @@
 //!
 //! Upstream: `source/SMLib/src/SmBrep.cpp`, `source/SMLib/inc/SmBrep.h`.
 //!
+//! Modified by Alp Lab AB, 2026-12-05: candidate boxes in [`create_faces_with_curves`]
+//! (the face a loop starts in is found among the faces whose box holds the start point,
+//! in the same order, instead of by classifying against every face).
+//!
 //! | Rust                                   | Upstream                                  |
 //! |----------------------------------------|-------------------------------------------|
 //! | [`create_faces_with_curves`]           | `SmBrep::CreateFacesWithCurves`           |
@@ -59,6 +63,12 @@
 //!   (`topology.brep_p9`), `MakeEdgeInFace` (`topology.brep_p5`), `MakeFaceWithCurves`
 //!   (`topology.brep_p7`) and `sm_MarkLoopsToDelete` (`topology.brep_p1`) call their
 //!   ports, which may defer further.
+//! - **Face search.** [`create_faces_with_curves`] finds the face a loop starts in as
+//!   upstream does (the first face, in creation order, the start point classifies to),
+//!   but passes over a planar face without classifying when its loop box (grown past
+//!   every tolerance the classification allows) lacks the point. The face found is the
+//!   same; the passed-over faces' classifications, which would only have said "not in
+//!   this face", are not made.
 //! - **Bounds.** No recursion here (`sm_MarkLoopsToDelete` bounds its own); every loop
 //!   runs over input arrays, B-rep lists or the solutions of a finite intersection, whose
 //!   splits are bounded by the solutions found.
@@ -69,6 +79,7 @@ use crate::curve::line::Line;
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError, SM_ERR_INVALID_INPUT};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
@@ -502,7 +513,7 @@ pub fn create_planar_faces_with_3d_curves(
 /// its end, or a deleted face is not one of the new faces; those of the callees;
 /// [`SolidError::InvalidInput`] without surface or for arrays shorter than the loop
 /// counts; [`SolidError::Unported`] (see the module docs).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream routine
+#[allow(clippy::too_many_arguments)] // one upstream routine
 pub fn create_faces_with_curves(
     k: &mut Kernel,
     b: &mut Brep,
@@ -512,6 +523,103 @@ pub fn create_faces_with_curves(
     orientations: &[OrientType],
     surface: Option<Surface>,
     fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<NewFaces> {
+    create_faces_with_curves_searched(
+        k,
+        b,
+        region,
+        loops,
+        curves_3d,
+        orientations,
+        surface,
+        fenv,
+        &mut FaceSearch::boxed(),
+    )
+}
+
+/// How [`create_faces_with_curves`] looks for the face a loop starts in, and what that
+/// cost. Upstream tries every face in creation order; with `use_boxes` a face whose box
+/// does not hold the start point is passed over without a classification, which cannot
+/// change the answer (see [`planar_face_box`]). The counts are for the tests.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))] // the counts are read by the tests only
+pub(crate) struct FaceSearch {
+    /// Pass over the faces whose box does not hold the start point.
+    pub(crate) use_boxes: bool,
+    /// The `Point3DClassify` calls made.
+    pub(crate) classified: usize,
+    /// The faces passed over by their box.
+    pub(crate) skipped: usize,
+}
+
+impl FaceSearch {
+    /// The search [`create_faces_with_curves`] makes.
+    pub(crate) const fn boxed() -> Self {
+        Self {
+            use_boxes: true,
+            classified: 0,
+            skipped: 0,
+        }
+    }
+}
+
+/// A box that holds every point [`qf1::point_3d_classify`] can put in `face`, when
+/// that is known: the box of the edges of `face`'s outer loop, each grown by its
+/// tolerance, then by a hundred times the point's tolerance and the face's own, which
+/// bounds the gap a point may have to the face (the sum of the two zone tolerances).
+///
+/// Known for a face on a plane only: the region inside a closed planar loop lies in the
+/// box of the loop's curves, and a point classifies to the face only inside its outer
+/// loop. Any other face, and any face whose loop boxes cannot be computed, has none and
+/// is always tried.
+fn planar_face_box(k: &Kernel, b: &Brep, face: FaceId, tol: f64) -> Option<Extent3d> {
+    use crate::nurbs::b_spline_curve::BoundingBoxRequest;
+    use crate::surface::surface::SurfaceKind;
+    let record = b.face(face).ok()?;
+    if !matches!(record.surface.as_ref()?.kind(), SurfaceKind::Plane(_)) {
+        return None;
+    }
+    let margin = 100.0 * (tol + record.tolerance);
+    let req = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let mut outer = Extent3d::new();
+    let mut any = false;
+    for l in face2::outer_loops(b, face).ok()? {
+        for e in loopuse::loop_edges(b, l).ok()? {
+            let edge = b.edge(e?).ok()?;
+            let mut edge_box = edge
+                .curve
+                .as_ref()?
+                .calculate_bounding_box(k, &edge.interval, req, true)
+                .ok()?
+                .normal?;
+            edge_box.expand_absolute(edge.tolerance);
+            outer = outer.union(&edge_box);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    outer.expand_absolute(margin);
+    Some(outer)
+}
+
+/// [`create_faces_with_curves`] with the face search `search` (and its counts).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream routine
+pub(crate) fn create_faces_with_curves_searched(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    loops: &[usize],
+    curves_3d: Option<Vec<Option<Curve>>>,
+    orientations: &[OrientType],
+    surface: Option<Surface>,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+    search: &mut FaceSearch,
 ) -> Result<NewFaces> {
     // Check for region default.
     let region = region.or(b.infinite_region());
@@ -530,6 +638,11 @@ pub fn create_faces_with_curves(
         let new_face = big.face;
 
         let mut faces: Vec<Option<FaceId>> = vec![Some(new_face)];
+        // The box of each face in `faces` (same slots), where one is known. A face that
+        // a later loop splits only loses area (the loop's inside and the loops in it
+        // move to the new face), so its box keeps holding it and needs no update; the
+        // big face covers the whole surface and has none.
+        let mut face_boxes: Vec<Option<Extent3d>> = vec![None];
 
         let face_loops = face2::loops(b, new_face, false, None)?;
         if face_loops.len() != 1 {
@@ -575,7 +688,22 @@ pub fn create_faces_with_curves(
                             new_face
                         } else {
                             let mut found = None;
-                            for &f1 in faces.iter().flatten() {
+                            for (slot, f1) in faces.iter().enumerate() {
+                                let Some(f1) = *f1 else {
+                                    continue;
+                                };
+                                // (the faces are visited in their creation order, as
+                                // upstream: a face whose box lacks the point cannot
+                                // classify it to the face, so passing it over finds the
+                                // same first face)
+                                let face_box = face_boxes.get(slot).copied().flatten();
+                                if search.use_boxes
+                                    && face_box.is_some_and(|fb| !fb.contains_point(start_pt, 0.0))
+                                {
+                                    search.skipped += 1;
+                                    continue;
+                                }
+                                search.classified += 1;
                                 let mut pc = PointClassification::<EntityRef>::new(tol);
                                 qf1::point_3d_classify(
                                     k,
@@ -660,6 +788,7 @@ pub fn create_faces_with_curves(
                         return Err(SolidError::sm_err(OP));
                     }
                     faces.push(Some(nf));
+                    face_boxes.push(planar_face_box(k, b, nf, tol));
                 }
 
                 // Update the current vertex:
