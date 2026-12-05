@@ -114,7 +114,10 @@ pub(super) fn reseed(
         m.domain == scheme.domain
             && Arc::ptr_eq(&m.instance, &instance)
             && m.slots.iter().zip(&slots).all(|(then, now)| then <= now)
-            && m.removed.iter().zip(&removed).all(|(then, now)| then <= now)
+            && m.removed
+                .iter()
+                .zip(&removed)
+                .all(|(then, now)| then <= now)
     });
     if usable {
         incremental(records, b, scheme, &slots);
@@ -239,7 +242,10 @@ mod tests {
             line([0.0, extent], [0.0, 0.0]),
         ];
         curves.extend((0..n).map(|i| {
-            let (x, y) = (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0);
+            let (x, y) = (
+                10.0 * (i % side) as f64 + 5.0,
+                10.0 * (i / side) as f64 + 5.0,
+            );
             Curve::from(create_circle(Point3::new(x, y, 0.0), 2.0).unwrap())
         }));
         curves

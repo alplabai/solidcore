@@ -832,7 +832,10 @@ impl LoopUvBoxes {
         };
         let current = !newer(&self.loops, l.index())
             && !newer(&self.loopuses, entry.loopuse.index())
-            && !entry.edgeuses.iter().any(|e| newer(&self.edgeuses, e.index()))
+            && !entry
+                .edgeuses
+                .iter()
+                .any(|e| newer(&self.edgeuses, e.index()))
             && !entry.edges.iter().any(|e| newer(&self.edges, e.index()));
         current.then_some(entry)
     }

@@ -1590,7 +1590,12 @@ mod tests {
     fn cell_centres(n: usize) -> (Vec<(f64, f64)>, usize) {
         let side = (1..=n.max(1)).find(|s| s * s >= n).unwrap_or(1);
         let centres = (0..n)
-            .map(|i| (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0))
+            .map(|i| {
+                (
+                    10.0 * (i % side) as f64 + 5.0,
+                    10.0 * (i / side) as f64 + 5.0,
+                )
+            })
             .collect();
         (centres, side)
     }
@@ -1657,7 +1662,12 @@ mod tests {
         }
         for &v in b.vertex_list() {
             let vertex = b.vertex(v).unwrap();
-            writeln!(s, "vertex {v:?} {:?} tol {:?}", vertex.point, vertex.tolerance).unwrap();
+            writeln!(
+                s,
+                "vertex {v:?} {:?} tol {:?}",
+                vertex.point, vertex.tolerance
+            )
+            .unwrap();
         }
         s
     }
@@ -1722,7 +1732,13 @@ mod tests {
         )
         .unwrap();
         let print = fingerprint(&k, &b, &made);
-        (b, made, print, search, crate::kernel::fast_path_stats::read())
+        (
+            b,
+            made,
+            print,
+            search,
+            crate::kernel::fast_path_stats::read(),
+        )
     }
 
     /// The faces and edges are the same with and without the boxes, and the boxes only

@@ -50,7 +50,12 @@ fn circle(x: f64, y: f64, r: f64) -> Curve {
 fn cells(n: usize) -> (Vec<(f64, f64)>, usize) {
     let side = (1..=n.max(1)).find(|s| s * s >= n).unwrap_or(1);
     let centres = (0..n)
-        .map(|i| (10.0 * (i % side) as f64 + 5.0, 10.0 * (i / side) as f64 + 5.0))
+        .map(|i| {
+            (
+                10.0 * (i % side) as f64 + 5.0,
+                10.0 * (i / side) as f64 + 5.0,
+            )
+        })
         .collect();
     (centres, side)
 }

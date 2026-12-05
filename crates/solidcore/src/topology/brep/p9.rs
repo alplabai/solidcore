@@ -2671,9 +2671,10 @@ impl ConvexOuter {
             return false;
         }
         let margin = 10.0 * (tolerance + self.slack);
-        self.corners.iter().zip(&self.dirs).all(|(corner, dir)| {
-            self.turn * self.normal.cross(*dir).dot(point - *corner) >= margin
-        })
+        self.corners
+            .iter()
+            .zip(&self.dirs)
+            .all(|(corner, dir)| self.turn * self.normal.cross(*dir).dot(point - *corner) >= margin)
     }
 }
 
