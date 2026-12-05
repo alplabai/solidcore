@@ -1,6 +1,9 @@
 //! The [`Kernel`] value: tolerances, deterministic RNG and caches, passed explicitly to
 //! operations in place of upstream's process-global context.
 //!
+//! Modified by Alp Lab AB, 2026-12-05: the switches and counters of the verified fast paths
+//! (`Kernel::fast_paths`).
+//!
 //! Upstream: `source/SMLib/inc/SmContext.h` (`SmContext`), `SmTol.h` (`SmTol`,
 //! `SmTol3d`), the tolerance defaults of `SmMath.h`, the `SmCacheMgr*` classes, and
 //! `SM_API`'s `SmApiGetOrCreateContext()`.
@@ -422,6 +425,48 @@ pub struct UpstreamFixes {
     pub boolean_skips_faces_apart: bool,
 }
 
+/// Not upstream: the switches and counters of the verified fast paths, which decide a
+/// classification from the geometry where it proves the answer and leave every other
+/// case to upstream's own code: the nesting test of an inner loop in `MakeEdgeInFaceWithVU`
+/// (`topology::brep::p9`) and the loop containment walk of `PointClassify`
+/// (`query::face::p2`). Both are on by default; the tests turn them off to compare, and
+/// read the counters to see what the paths save.
+#[derive(Debug, Clone)]
+pub(crate) struct FastPaths {
+    /// Decide an inner loop's nesting from the geometry where it is proven.
+    pub(crate) nesting: bool,
+    /// Skip a loop in the containment walk whose box excludes the point.
+    pub(crate) containment: bool,
+    /// The inner loops whose nesting was classified (the original code ran).
+    pub(crate) nesting_classified: Cell<usize>,
+    /// The inner loops whose nesting the geometry decided.
+    pub(crate) nesting_decided: Cell<usize>,
+    /// The loops the containment walk ran on.
+    pub(crate) containment_walked: Cell<usize>,
+    /// The loops the containment walk skipped.
+    pub(crate) containment_skipped: Cell<usize>,
+}
+
+impl Default for FastPaths {
+    fn default() -> Self {
+        Self {
+            nesting: true,
+            containment: true,
+            nesting_classified: Cell::new(0),
+            nesting_decided: Cell::new(0),
+            containment_walked: Cell::new(0),
+            containment_skipped: Cell::new(0),
+        }
+    }
+}
+
+impl FastPaths {
+    /// Counts one more of `counter`.
+    pub(crate) fn tick(counter: &Cell<usize>) {
+        counter.set(counter.get().saturating_add(1));
+    }
+}
+
 /// Options for [`Kernel::new`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelOptions {
@@ -478,6 +523,9 @@ pub struct Kernel {
     pub memoize_curve_caches: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
+    /// Not upstream: the verified fast paths' switches and counters.
+    #[doc(hidden)]
+    pub(crate) fast_paths: FastPaths,
     /// Not upstream: the default-record map of the last `kernel_named_edit`
     /// (`topology::brep::p3`), kept only to reuse its allocation; every edit resets it
     /// to the records of a fresh seeding, so it never carries state between edits.
@@ -504,6 +552,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: !cfg!(feature = "curve-memo-off"),
             fixes: UpstreamFixes::default(),
+            fast_paths: FastPaths::default(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
         }
     }

@@ -46,13 +46,18 @@
 //! WR-527, #1527): on two planes, `MakeEdgeInFaceWithVU` leaves an inner loop whose
 //! test point lies outside the new face's outer loop box (at the retry tolerance)
 //! in place without classifying it, as the fork's tangency-labs/smlib@60b1c6a.
+//!
+//! Modified by Alp Lab AB, 2026-12-05: `MakeEdgeInFaceWithVU`'s nesting test of the inner
+//! loops of the split face (`NestingProof`, the fast path of `Kernel::fast_paths`)
+//! leaves a loop in place without classifying it where the geometry proves that both
+//! classifications would; every other loop is classified as upstream.
 
 use crate::curve::curve::Curve;
 use crate::error::{ignore_status, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object::NotifyOperation;
-use crate::kernel::Kernel;
+use crate::kernel::{FastPaths, Kernel};
 use crate::math::{Point3, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2240,6 +2245,14 @@ fn redistribute_inner_loops(
         None
     };
 
+    // Verified fast path (`NestingProof`): the loops the geometry proves stay in the
+    // original face, without classifying them; every other loop runs the code below.
+    let proof = if classify_to_original && k.fast_paths.nesting && loops.len() > 1 {
+        NestingProof::new(k, b, face, new_face)
+    } else {
+        None
+    };
+
     let mut i = 1;
     while let Some(&loop_) = loops.get(i) {
         if loop_ == new_loop || loop_ == start_loop {
@@ -2263,10 +2276,29 @@ fn redistribute_inner_loops(
             i += 1;
             continue;
         }
+        // The fast path keeps the loop where the geometry proves both classifications
+        // below do (`NestingProof::keeps_loop`). Debug builds run them anyway, when that
+        // changes nothing (every outer-loop edge use has its trim, so no classification
+        // makes one), and check they agree; with a missing trim the fast path decides
+        // alone, so the order of the trims the classifications make is not checked.
+        let keeps = proof
+            .as_ref()
+            .is_some_and(|proof| proof.keeps_loop(point, tolerance));
+        let cross_check = cfg!(debug_assertions)
+            && keeps
+            && outer_trims_present(b, face)?
+            && outer_trims_present(b, new_face)?;
+        if keeps {
+            FastPaths::tick(&k.fast_paths.nesting_decided);
+        } else {
+            FastPaths::tick(&k.fast_paths.nesting_classified);
+        }
         let target = if classify_to_original { face } else { new_face };
         let other = if classify_to_original { new_face } else { face };
         let mut pc = PointClassification::<EntityRef>::new(tolerance);
-        let need_move = if missing_new && missing_original {
+        let need_move = if keeps && !cross_check {
+            false
+        } else if missing_new && missing_original {
             // Both statuses and the drop's success flag are ignored natively.
             let _old_domain = computed_uv_domain(k, b, face)?;
             let new_domain = computed_uv_domain(k, b, new_face)?;
@@ -2348,6 +2380,10 @@ fn redistribute_inner_loops(
                 pc.point_class() != PointClassType::Unknown
             }
         };
+        debug_assert!(
+            !(cross_check && need_move),
+            "the geometry kept {loop_:?} in {face:?} but its classifications move it"
+        );
         if need_move {
             face_notify(b, face, env, NotifyOperation::PreEdit)?;
             face_notify(b, new_face, env, NotifyOperation::PreEdit)?;
@@ -2416,6 +2452,228 @@ fn new_face_outer_box(
         outer_box = outer_box.union(&edge_box);
     }
     Ok(Some(outer_box))
+}
+
+/// Whether every edge use of `face`'s outer loops has its UV trim curve, so that a
+/// classification against the outer loops makes none.
+fn outer_trims_present(b: &Brep, face: FaceId) -> Result<bool> {
+    use crate::topology::{edgeuse::p1 as eu1, face::p2 as fp2, loopuse as lu};
+    for loop_ in fp2::outer_loops(b, face)? {
+        let loopuse = required(b.loop_(loop_)?.loopuse, "outer loop without loopuse")?;
+        for eu in lu::edgeuses(b, loopuse, None, None)? {
+            if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// What [`redistribute_inner_loops`] can decide without classifying (the fast path of
+/// `Kernel::fast_paths`, `nesting`): that an inner loop stays in the original face.
+///
+/// The original code classifies the loop's sample point against the original face's
+/// outer loop (`point_3d_classify`, outer loop only, retried at 100 times the tolerance
+/// when it fails), moves the loop when that is `Unknown`, and otherwise (outer loops
+/// that share no edge) classifies it against the new face's outer loop, keeping the
+/// loop when that is `Unknown`. The loop therefore stays when the first is not
+/// `Unknown` and the second is. The path decides that when:
+///
+/// 1. *First, not `Unknown`.* The original face is on a plane and its outer loop is one
+///    convex polygon of line edges (a closed chain, every turn the same way, the turns
+///    summing to a full turn). The sample point is within a tenth of its tolerance of
+///    the plane, its parameters (the plane is affine in them) lie in the face's
+///    parameter domain, and it is inside every edge's line by ten times the sum of its
+///    tolerance and the zones of the faces and edges. The surface solve then finds it
+///    (distance to the plane well inside the tolerance), the loop containment finds it
+///    inside the outer loop and on none of its edges or vertices, and the gap to the
+///    face is far inside the intersection tolerance: a `Face` classification.
+/// 2. *Second, `Unknown`.* The new face is on a plane too (so its outer loop lies in the
+///    box of its edge curves, grown by their tolerances) and the point is outside that
+///    box grown by four times the sum of the retry tolerance and the zones of both faces
+///    and of the new outer loop's vertices. No surface point within the gap of the
+///    sample point can then be inside that loop, on one of its edges or at one of its
+///    vertices. (If the outer loops share an edge the original keeps the loop without
+///    this classification, which agrees.)
+///
+/// Not decided here, so classified as before: a non-planar face, an outer loop with a
+/// curve, a loop of more than 64 edges or one that is not convex, a point near the
+/// plane's or the polygon's edge, or a seam. Not covered: a classification that fails
+/// with an error of a kind that is never retried (an unported callee), which the
+/// original would return and the path does not run; and, as the maintainers decided, the
+/// order in which the classifications make missing UV trim curves.
+struct NestingProof {
+    target: ConvexOuter,
+    new_box: crate::geom::extent3d::Extent3d,
+    new_zone: f64,
+}
+
+impl NestingProof {
+    /// The proof for splitting `face` into `face` and `new_face`, when both are planar and
+    /// `face`'s outer loop is convex.
+    fn new(k: &Kernel, b: &Brep, face: FaceId, new_face: FaceId) -> Option<Self> {
+        use crate::topology::{face::p2 as fp2, loopuse as lu};
+        let new_box = new_face_outer_box(k, b, face, new_face).ok()??;
+        let target = ConvexOuter::of(k, b, face)?;
+        let mut vertex_zone = 0.0;
+        for loop_ in fp2::outer_loops(b, new_face).ok()? {
+            for v in lu::loop_vertices(b, loop_).ok()?.into_iter().flatten() {
+                vertex_zone = crate::math::max2(vertex_zone, b.vertex(v).ok()?.tolerance);
+            }
+        }
+        let new_zone =
+            b.face(face).ok()?.tolerance + b.face(new_face).ok()?.tolerance + vertex_zone;
+        Some(Self {
+            target,
+            new_box,
+            new_zone,
+        })
+    }
+
+    /// Whether the geometry proves that both classifications keep the loop whose sample
+    /// point is `point`, of tolerance `tolerance` (see the type).
+    fn keeps_loop(&self, point: Point3, tolerance: f64) -> bool {
+        self.target.holds(point, tolerance)
+            && !self
+                .new_box
+                .contains_point(point, 4.0 * (100.0 * tolerance + self.new_zone))
+    }
+}
+
+/// The outer loop of a planar face when it is a convex polygon of lines, with the
+/// plane's parameters (see [`NestingProof`]).
+struct ConvexOuter {
+    /// The plane's point at `uv0`, its unit normal and its partial derivatives there
+    /// (constant: the plane is affine in its parameters).
+    origin: Point3,
+    normal: Vec3,
+    du: Vec3,
+    dv: Vec3,
+    uv0: crate::math::Point2,
+    /// `du.du`, `dv.dv`, `du.dv` and the determinant of that Gram matrix.
+    gram: [f64; 4],
+    uv_domain: crate::geom::extent2d::Extent2d,
+    /// The polygon's corners and the unit directions of its sides, in loop order.
+    corners: Vec<Point3>,
+    dirs: Vec<Vec3>,
+    /// `1` when the polygon turns left about the normal, else `-1`.
+    turn: f64,
+    /// The greatest edge tolerance, plus the face's and the B-rep's.
+    slack: f64,
+}
+
+impl ConvexOuter {
+    fn of(k: &Kernel, b: &Brep, face: FaceId) -> Option<Self> {
+        use crate::curve::curve::CurveKind;
+        use crate::surface::surface::SurfaceKind;
+        use crate::topology::{edgeuse::p1 as eu1, face::p2 as fp2, loopuse as lu};
+        const MAX_SIDES: usize = 64;
+        let record = b.face(face).ok()?;
+        let surface = record.surface.as_ref()?;
+        if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            return None;
+        }
+        let uv0 = record.uv_domain.mid();
+        let (origin, du, dv) = surface
+            .evaluate_1st_derivatives(k, uv0, false, false)
+            .ok()?;
+        let (a, c, e) = (du.dot(du), dv.dot(dv), du.dot(dv));
+        let det = a * c - e * e;
+        if det.is_nan() || det <= crate::math::EFF_ZERO {
+            return None;
+        }
+        let normal = du.cross(dv).unitize().ok()?;
+
+        let loops = fp2::outer_loops(b, face).ok()?;
+        let [outer] = loops.as_slice() else {
+            return None;
+        };
+        let loopuse = b.loop_(*outer).ok()?.loopuse?;
+        let uses = lu::edgeuses(b, loopuse, None, None).ok()?;
+        if !(3..=MAX_SIDES).contains(&uses.len()) {
+            return None;
+        }
+        let (mut starts, mut ends) = (Vec::new(), Vec::new());
+        let mut edge_tolerance = 0.0;
+        for eu in uses {
+            let edge = b.edge(eu1::edge(b, eu).ok()??).ok()?;
+            let curve = edge.curve.as_ref()?;
+            if !matches!(curve.kind(), CurveKind::Line(_)) {
+                return None;
+            }
+            let (from, to) = if eu1::orientation(b, eu).ok()? == OrientType::Opposite {
+                (edge.interval.max(), edge.interval.min())
+            } else {
+                (edge.interval.min(), edge.interval.max())
+            };
+            starts.push(curve.evaluate_point(k, from).ok()?);
+            ends.push(curve.evaluate_point(k, to).ok()?);
+            edge_tolerance = crate::math::max2(edge_tolerance, edge.tolerance);
+        }
+        let slack = edge_tolerance + record.tolerance + b.tolerance();
+        // a closed chain: each side ends where the next begins
+        let closed = starts
+            .iter()
+            .cycle()
+            .skip(1)
+            .zip(&ends)
+            .all(|(next, end)| next.distance(*end) <= slack);
+        if !closed {
+            return None;
+        }
+        let mut dirs = Vec::new();
+        for (from, to) in starts.iter().zip(starts.iter().cycle().skip(1)) {
+            dirs.push((*to - *from).unitize().ok()?);
+        }
+        // convex: every turn the same way, and they sum to one full turn
+        let angles: Vec<f64> = dirs
+            .iter()
+            .zip(dirs.iter().cycle().skip(1))
+            .map(|(d, next)| d.cross(*next).dot(normal).atan2(d.dot(*next)))
+            .collect();
+        let sum: f64 = angles.iter().sum();
+        let turn = if sum >= 0.0 { 1.0 } else { -1.0 };
+        if (sum.abs() - crate::math::TWO_PI).abs() > 1e-6
+            || angles.iter().any(|angle| turn * angle < -1e-9)
+        {
+            return None;
+        }
+        Some(Self {
+            origin,
+            normal,
+            du,
+            dv,
+            uv0,
+            gram: [a, c, e, det],
+            uv_domain: record.uv_domain,
+            corners: starts,
+            dirs,
+            turn,
+            slack,
+        })
+    }
+
+    /// Whether a classification of `point`, of tolerance `tolerance`, against the face's
+    /// outer loop is not `Unknown` (see [`NestingProof`], first point).
+    fn holds(&self, point: Point3, tolerance: f64) -> bool {
+        let r = point - self.origin;
+        if self.normal.dot(r).abs() > 0.1 * tolerance {
+            return false;
+        }
+        let [a, c, e, det] = self.gram;
+        let (ru, rv) = (self.du.dot(r), self.dv.dot(r));
+        let uv = crate::math::Point2::new(
+            self.uv0.x + (c * ru - e * rv) / det,
+            self.uv0.y + (a * rv - e * ru) / det,
+        );
+        if !self.uv_domain.contains_point(uv, 0.0) {
+            return false;
+        }
+        let margin = 10.0 * (tolerance + self.slack);
+        self.corners.iter().zip(&self.dirs).all(|(corner, dir)| {
+            self.turn * self.normal.cross(*dir).dot(point - *corner) >= margin
+        })
+    }
 }
 
 fn edge_sample(k: &Kernel, b: &Brep, edge: EdgeId) -> Result<(Point3, f64)> {
